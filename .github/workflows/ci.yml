@@ -1,0 +1,22 @@
+name: verify-linux-server
+on: [push, pull_request]
+jobs:
+  offline-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release --bin ikeep --example quic_probe
+      - run: python3 tests/smoke.py target/release/ikeep
+      - run: python3 tests/all_listeners.py --ikeep target/release/ikeep
+      - run: python3 tests/anytls_slow.py --ikeep target/release/ikeep
+      - run: python3 tests/anytls_uot.py --ikeep target/release/ikeep
+      - run: python3 tests/hy2_quinn_probe.py --ikeep target/release/ikeep --probe target/release/examples/quic_probe
