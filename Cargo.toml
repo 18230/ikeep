@@ -2,6 +2,10 @@
 name = "ikeep"
 version = "0.9.3"
 edition = "2021"
+description = "Lightweight, high-performance proxy server written in Rust and Tokio"
+authors = ["Devkeep <devkeep@163.com>"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/18230/ikeep"
 publish = false
 
 [dependencies]
