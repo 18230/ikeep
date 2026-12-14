@@ -383,6 +383,44 @@ pub struct ApiConfig {
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AcmeDns01Config {
+    pub provider: String,
+    #[serde(default)]
+    pub api_token: Option<String>,
+    #[serde(default)]
+    pub api_token_env: Option<String>,
+    #[serde(default)]
+    pub zone_id: Option<String>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub access_key_id_env: Option<String>,
+    #[serde(default)]
+    pub access_key_secret: Option<String>,
+    #[serde(default)]
+    pub access_key_secret_env: Option<String>,
+    #[serde(default)]
+    pub secret_id: Option<String>,
+    #[serde(default)]
+    pub secret_id_env: Option<String>,
+    #[serde(default)]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    pub secret_key_env: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub cleanup_endpoint: Option<String>,
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default)]
+    pub auth_header_env: Option<String>,
+    #[serde(default)]
+    pub propagation_seconds: Option<u64>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct AcmeConfig {
     pub domains: Vec<String>,
     pub email: String,
@@ -396,6 +434,8 @@ pub struct AcmeConfig {
     pub http_listen: Option<SocketAddr>,
     #[serde(default)]
     pub webroot: Option<PathBuf>,
+    #[serde(default)]
+    pub dns01: Option<AcmeDns01Config>,
     #[serde(default)]
     pub renew_before_days: Option<u64>,
     #[serde(default)]
@@ -791,6 +831,12 @@ impl Config {
             }
             if let Some(w) = &mut ac.webroot {
                 *w = base.join(&*w);
+            }
+            if let Some(d) = &ac.dns01 {
+                if ac.webroot.is_some() || ac.http_listen.is_some() {
+                    return Err(bad("ACME cannot combine dns01 with webroot or http-listen"));
+                }
+                crate::acme::validate_dns01_config(d)?;
             }
         }
         let mut rules = Vec::with_capacity(conf.rules.len());

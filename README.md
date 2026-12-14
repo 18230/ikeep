@@ -22,14 +22,14 @@ ikeep 是独立实现的 Rust / Tokio 高性能轻量级代理服务端，面向
   - 内置 DNS 解析支持 UDP、TCP (`tcp://`)、DoT (`tls://`)、DoH (`https://`)、DoQ (`quic://`)，TTL 缓存与 Singleflight 并发请求合并。
 - **全协议出站与策略组**：支持 `direct`、`reject`、`socks5`、`http`、`trojan`、`ss2022`、`vmess` 出站，`detour` 多跳链式代理（自动成环检测），`selector` / `urltest` / `fallback` 策略组与后台延迟探测；支持多出口 IP 轮询（`bind-addresses`）、`routing-mark`、`bind-interface` 与 Linux `tcp-fast-open`。
 - **内置 ACME v2 与 Clash API**：
-  - RFC 8555 自动证书申请与续期（ES256 JWS），支持独立 HTTP-01 监听，也支持与 Nginx 80 端口共存的 **`webroot` 模式**（直接写入 `{webroot}/.well-known/acme-challenge/{token}` 并自动清理，无需抢占 80 端口），续期后自动热重载配置；
+  - RFC 8555 自动证书申请与续期（ES256 JWS），支持独立 HTTP-01、`webroot` 静态目录以及 **内置 DNS-01**（原生支持 **Cloudflare**、**阿里云 AliDNS**、**腾讯云 DNSPod** 与通用 **Webhook**，无需占用 80/443 端口、支持泛域名证书），续期后自动热重载配置；
   - Clash REST/WebSocket API：`/version`、`/configs` (`GET`/`PATCH`)、`/proxies` (`GET`/`PUT` 切换策略组)、`/rules`、`/memory`、`/traffic`、`/connections` (`GET`/`DELETE`)、`/users`、`/metrics`（Prometheus）。
 - **低内存与高可靠**：Release Linux x86-64 static-pie 裁剪二进制约 **11 MB**（macOS release 约 10 MB）；全 8 监听器 + API 运行态空闲 RSS 约 **7.4 MiB**，内置 glibc `malloc_trim` 定时/重载归还内存；全仓非测试生产代码零 `.unwrap()` / `.expect()` / `panic!()`。
 
 ## 编译与验证
 
 ```sh
-# 1. 代码检查与全套单元测试（104 项含 RFC 8448 测试向量、5000 轮模糊抗毁、HTTP/2 流控、DNS 复用与审计回归）
+# 1. 代码检查与全套单元测试（106 项含 RFC 8448 测试向量、5000 轮模糊抗毁、HTTP/2 流控、DNS 复用、ACME DNS-01 与审计回归）
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
@@ -51,12 +51,15 @@ sniff: true
 geoip-path: geoip.dat
 geosite-path: geosite.dat
 
-# 与宿主机 Nginx 共存（不占用 80 端口，写 webroot 自动签发并在到期前 30 天续期热载）
+# 完全无需占用 80/443 端口，通过 DNS-01 自动签发含泛域名证书（另支持 webroot 与 http-listen）
 acme:
   domains:
     - node.example.com
+    - "*.example.com"
   email: admin@example.com
-  webroot: /var/www/html
+  dns01:
+    provider: cloudflare   # 可选 cloudflare | alidns | dnspod | webhook
+    api-token-env: CF_API_TOKEN
   certificate: certs/fullchain.pem
   private-key: certs/privkey.pem
   account-key: certs/account.key
