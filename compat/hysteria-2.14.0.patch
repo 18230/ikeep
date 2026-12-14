@@ -1,0 +1,117 @@
+--- a/core/client/client.go
++++ b/core/client/client.go
+@@ -287,6 +287,9 @@
+ 	return c.Orig.Write(b)
+ }
+ 
++// A FIN must not cancel the read half of the QUIC stream.
++func (c *tcpConn) CloseWrite() error { return c.Orig.Stream.Close() }
++
+ func (c *tcpConn) Close() error {
+ 	return c.Orig.Close()
+ }
+--- a/app/internal/socks5/server.go
++++ b/app/internal/socks5/server.go
+@@ -1,9 +1,12 @@
+ package socks5
+ 
+ import (
++	"context"
+ 	"encoding/binary"
+ 	"io"
+ 	"net"
++	"sync/atomic"
++	"time"
+ 
+ 	"github.com/txthinking/socks5"
+ 
+@@ -118,6 +121,21 @@
+ 	return true, nil
+ }
+ 
++// Keep the remaining half alive while data is still flowing.
++type progressWriter struct {
++	io.Writer
++	started time.Time
++	last    *atomic.Int64
++}
++
++func (w progressWriter) Write(p []byte) (int, error) {
++	n, err := w.Writer.Write(p)
++	if n > 0 {
++		w.last.Store(int64(time.Since(w.started)))
++	}
++	return n, err
++}
++
+ func (s *Server) handleTCP(conn net.Conn, req *socks5.Request) {
+ 	defer conn.Close()
+ 
+@@ -146,15 +164,42 @@
+ 	// Send reply and start relaying
+ 	_ = sendSimpleReply(conn, socks5.RepSuccess)
+ 	copyErrChan := make(chan error, 2)
+-	go func() {
+-		_, err := io.Copy(rConn, conn)
++	started := time.Now()
++	var last atomic.Int64
++	relay := func(dst, src net.Conn) {
++		_, err := io.Copy(progressWriter{dst, started, &last}, src)
++		if err == nil {
++			if half, ok := dst.(interface{ CloseWrite() error }); ok {
++				err = half.CloseWrite()
++			} else {
++				err = io.ErrClosedPipe
++			}
++		}
+ 		copyErrChan <- err
+-	}()
+-	go func() {
+-		_, err := io.Copy(conn, rConn)
+-		copyErrChan <- err
+-	}()
+-	closeErr = <-copyErrChan
++	}
++	go relay(rConn, conn)
++	go relay(conn, rConn)
++	if closeErr = <-copyErrChan; closeErr != nil {
++		return
++	}
++	// Bound inactivity after the first FIN, not total transfer time.
++	const idle = 5 * time.Minute
++	first := time.Since(started)
++	timer := time.NewTimer(idle)
++	defer timer.Stop()
++	for {
++		select {
++		case closeErr = <-copyErrChan:
++			return
++		case <-timer.C:
++			remain := idle - (time.Since(started) - max(first, time.Duration(last.Load())))
++			if remain <= 0 {
++				closeErr = context.DeadlineExceeded
++				return
++			}
++			timer.Reset(remain)
++		}
++	}
+ }
+ 
+ func (s *Server) handleUDP(conn net.Conn, req *socks5.Request) {
+--- a/app/internal/proxymux/mux.go
++++ b/app/internal/proxymux/mux.go
+@@ -292,6 +292,14 @@
+ 	bRead bool
+ }
+ 
++// Preserve TCP half-close through protocol detection.
++func (c *connWithOneByte) CloseWrite() error {
++	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
++		return w.CloseWrite()
++	}
++	return io.ErrClosedPipe
++}
++
+ func (c *connWithOneByte) Read(bs []byte) (int, error) {
+ 	if c.bRead {
+ 		return c.Conn.Read(bs)

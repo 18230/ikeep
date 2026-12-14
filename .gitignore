@@ -1,0 +1,7 @@
+/target/
+/dist/
+/config.yaml
+__pycache__/
+*.key
+key.pem
+.DS_Store

@@ -1,0 +1,34 @@
+--- a/proxy/socks/server.go
++++ b/proxy/socks/server.go
+@@ -25,6 +25,22 @@
+ 	"github.com/xtls/xray-core/transport/internet/udp"
+ )
+ 
++// Propagate outbound EOF while the application may still be uploading.
++type socksReplyWriter struct {
++	buf.Writer
++	finish func() error
++}
++
++func (w *socksReplyWriter) Close() error { return w.finish() }
++
++func replyWriter(conn stat.Connection) buf.Writer {
++	w := buf.NewWriter(conn)
++	if tcp, ok := stat.TryUnwrapStatsConn(conn).(*net.TCPConn); ok {
++		return &socksReplyWriter{Writer: w, finish: sync.OnceValue(tcp.CloseWrite)}
++	}
++	return w
++}
++
+ // Server is a SOCKS 5 proxy server
+ type Server struct {
+ 	config        *ServerConfig
+@@ -157,7 +173,7 @@
+ 		if err := dispatcher.DispatchLink(
+ 			ctx, dest, &transport.Link{
+ 				Reader: reader,
+-				Writer: buf.NewWriter(conn),
++				Writer: replyWriter(conn),
+ 			},
+ 		); err != nil {
+ 			return errors.New("failed to dispatch request").Base(err)
