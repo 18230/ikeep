@@ -1,10 +1,10 @@
 //! SIP022 session-based UDP (AES-GCM & XChaCha20-Poly1305) with optional SIP023 EIH.
 use super::{decrypt_identity, invalid, now, Cipher, Method, Server, TAG};
-use crate::stats::{inc, SS};
+use crate::stats::{inc, SS, UDP_SESSION_QUEUE};
 use crate::{
-    config::{Config, NetKind, RouteContext, Rule},
+    config::{Config, Rule},
     inbound::{read_target, Target},
-    outbound::permitted_for,
+    outbound::UdpRouteCache,
 };
 use aes::{
     cipher::{BlockDecrypt, BlockEncrypt, KeyInit},
@@ -33,7 +33,6 @@ use zeroize::Zeroizing;
 
 const UDP_MAX: usize = 65507;
 const SESSION_TTL: Duration = Duration::from_secs(61);
-const QUEUE: usize = 8;
 const SESSION_CAP: usize = 256;
 
 enum HeaderKey {
@@ -418,27 +417,16 @@ async fn actor(
         seq: 0,
     };
     let mut allow: HashMap<SocketAddr, Instant> = HashMap::new();
+    let mut route_cache = UdpRouteCache::new(shared.dial);
     let mut wire = Vec::new();
     let mut batch: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
     loop {
         tokio::select! {
             packet=packets.recv()=>{
                 let Some(packet)=packet else{return Ok(());};
-                let sniffed = if shared.conf.sniff {
-                    crate::sniff::sniff_udp(packet.target.port, &packet.data)
-                } else {
-                    crate::sniff::Sniffed::default()
-                };
-                let ctx = RouteContext {
-                    port: packet.target.port,
-                    network: Some(NetKind::Udp),
-                    inbound: Some(&shared.server.tag),
-                    user: Some(lease.0.name()),
-                    protocol: sniffed.protocol,
-                };
-                let Ok(Ok(addrs))=timeout(shared.dial,permitted_for(&packet.target,&shared.conf,&shared.rules,&ctx)).await else {inc(&SS.route);continue;};
+                let Some(addrs)=route_cache.resolve(&packet.target,&packet.data,&shared.conf,&shared.rules,&shared.server.tag,lease.0.name()).await else {inc(&SS.route);continue;};
                 let mut sent=false;
-                for addr in addrs {
+                for &addr in addrs.iter() {
                     let target=canonical(addr);
                     if !dual && target.is_ipv6(){continue;}
                     if allow.len()>=64&&!allow.contains_key(&target){
@@ -619,7 +607,7 @@ pub async fn run(
                 if !windows.lock().map_err(|_|invalid("UDP session state unavailable"))?.insert(key,seq){continue;}
                 if let std::collections::hash_map::Entry::Vacant(entry)=sessions.entry(key){
                     let Ok(lease)=account.enter() else{continue};
-                    let (queue,packets)=mpsc::channel(QUEUE);
+                    let (queue,packets)=mpsc::channel(UDP_SESSION_QUEUE);
                     let (peer,rx)=watch::channel(from);
                     workers.spawn(actor(shared.clone(),key.1,lease,packets,rx));
                     entry.insert(Session{latest:Instant::now(),queue,peer});

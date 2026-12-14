@@ -2,6 +2,9 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use tokio::sync::mpsc;
 
+/// Bounded per-session UDP burst queue capacity shared across UDP inbounds.
+pub const UDP_SESSION_QUEUE: usize = 128;
+
 #[derive(Default)]
 pub struct Stats {
     pub errors: AtomicU64,
@@ -217,5 +220,18 @@ mod tests {
         assert!(!stats.enqueue(&tx, 3));
         assert_eq!(stats.full.load(Relaxed), 1);
         assert_eq!(stats.closed.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn udp_session_queue_absorbs_bursts_without_drops() {
+        let stats = Stats::default();
+        let (tx, mut rx) = mpsc::channel(UDP_SESSION_QUEUE);
+        for i in 0..64 {
+            assert!(stats.enqueue(&tx, i));
+        }
+        assert_eq!(stats.full.load(Relaxed), 0);
+        for i in 0..64 {
+            assert_eq!(rx.try_recv().unwrap(), i);
+        }
     }
 }

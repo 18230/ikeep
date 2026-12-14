@@ -1148,6 +1148,101 @@ pub async fn permitted_for(
     }
 }
 
+const UDP_ROUTE_CACHE_CAP: usize = 64;
+const UDP_ROUTE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct UdpRouteEntry {
+    host: String,
+    port: u16,
+    protocol: Option<&'static str>,
+    addrs: Arc<[SocketAddr]>,
+    expires: Instant,
+}
+
+/// Short-TTL per-session cache avoiding repeated sniffing, DNS, and rule work on UDP bursts.
+pub struct UdpRouteCache {
+    dial: Duration,
+    entries: Vec<UdpRouteEntry>,
+}
+
+impl UdpRouteCache {
+    pub fn new(dial: Duration) -> Self {
+        Self {
+            dial,
+            entries: Vec::new(),
+        }
+    }
+
+    pub async fn resolve(
+        &mut self,
+        target: &Target,
+        payload: &[u8],
+        conf: &Config,
+        rules: &[Rule],
+        inbound: &str,
+        user: &str,
+    ) -> Option<Arc<[SocketAddr]>> {
+        let protocol = if conf.sniff {
+            crate::sniff::sniff_udp(target.port, payload).protocol
+        } else {
+            None
+        };
+        let now = Instant::now();
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.port == target.port && e.protocol == protocol && e.host == target.host)
+        {
+            if entry.expires > now {
+                return Some(Arc::clone(&entry.addrs));
+            }
+        }
+        let ctx = RouteContext {
+            port: target.port,
+            network: Some(NetKind::Udp),
+            inbound: Some(inbound),
+            user: Some(user),
+            protocol,
+        };
+        let addrs = tokio::time::timeout(self.dial, permitted_for(target, conf, rules, &ctx))
+            .await
+            .ok()?
+            .ok()?;
+        let arc: Arc<[SocketAddr]> = Arc::from(addrs);
+        let expires = now + UDP_ROUTE_CACHE_TTL;
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.port == target.port && e.protocol == protocol && e.host == target.host)
+        {
+            entry.addrs = Arc::clone(&arc);
+            entry.expires = expires;
+            return Some(arc);
+        }
+        if self.entries.len() >= UDP_ROUTE_CACHE_CAP {
+            self.entries.retain(|e| e.expires > now);
+            if self.entries.len() >= UDP_ROUTE_CACHE_CAP {
+                if let Some((idx, _)) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.expires)
+                {
+                    self.entries.swap_remove(idx);
+                }
+            }
+        }
+        self.entries.push(UdpRouteEntry {
+            host: target.host.clone(),
+            port: target.port,
+            protocol,
+            addrs: Arc::clone(&arc),
+            expires,
+        });
+        Some(arc)
+    }
+}
+
 fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     if addrs.len() <= 1 {
         return addrs;
@@ -1949,5 +2044,42 @@ mod tests {
             config::decision(&compiled, "example.test", "192.0.2.5".parse().unwrap()),
             Action::Direct
         );
+    }
+
+    #[tokio::test]
+    async fn udp_route_cache_hits_and_bounds_capacity() {
+        let mut cache = UdpRouteCache::new(Duration::from_secs(2));
+        let conf = Config {
+            sniff: true,
+            ..Config::default()
+        };
+        let rules = config::compile_rules(vec![Rule::parse("MATCH,DIRECT").unwrap()]);
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 5353,
+        };
+        let first = cache
+            .resolve(&target, b"ping", &conf, &rules, "hy2", "u1")
+            .await
+            .unwrap();
+        let second = cache
+            .resolve(&target, b"pong", &conf, &rules, "hy2", "u1")
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.entries.len(), 1);
+
+        // Exceeding cap must prune/evict cleanly without panicking or growing unbounded.
+        for port in 1..=(UDP_ROUTE_CACHE_CAP as u16 + 10) {
+            let t = Target {
+                host: "127.0.0.1".into(),
+                port,
+            };
+            assert!(cache
+                .resolve(&t, b"x", &conf, &rules, "hy2", "u1")
+                .await
+                .is_some());
+        }
+        assert!(cache.entries.len() <= UDP_ROUTE_CACHE_CAP);
     }
 }

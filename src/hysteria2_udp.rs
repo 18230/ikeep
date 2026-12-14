@@ -1,9 +1,9 @@
 use super::{bad, diagnostic, net_error, push_int, trace, MAX_ADDRESS};
-use crate::stats::{inc, HY};
+use crate::stats::{inc, HY, UDP_SESSION_QUEUE};
 use crate::{
-    config::{Config, NetKind, RouteContext, Rule},
+    config::{Config, Rule},
     inbound::{authority, Target},
-    outbound::permitted_for,
+    outbound::UdpRouteCache,
     ss2022::udp::{canonical, make_egress},
 };
 use bytes::{Buf, Bytes};
@@ -199,26 +199,15 @@ async fn actor(
     let _sess_guard = crate::stats::CounterGuard::enter(&crate::stats::TABLE_UDP_SESSIONS);
     let (egress, dual) = make_egress()?;
     let mut peers: HashMap<SocketAddr, Instant> = HashMap::new();
+    let mut route_cache = UdpRouteCache::new(env.dial);
     let mut seq = 0u16;
     loop {
         tokio::select! {
             p=queue.recv()=>{
                 let Some(p)=p else {break;};
-                let sniffed = if env.conf.sniff {
-                    crate::sniff::sniff_udp(p.target.port, &p.data)
-                } else {
-                    crate::sniff::Sniffed::default()
-                };
-                let ctx = RouteContext {
-                    port: p.target.port,
-                    network: Some(NetKind::Udp),
-                    inbound: Some(&env.tag),
-                    user: Some(env.account.name()),
-                    protocol: sniffed.protocol,
-                };
-                let Ok(Ok(destinations))=timeout(env.dial,permitted_for(&p.target,&env.conf,&env.rules,&ctx)).await else{inc(&HY.route);continue;};
+                let Some(destinations)=route_cache.resolve(&p.target,&p.data,&env.conf,&env.rules,&env.tag,env.account.name()).await else{inc(&HY.route);continue;};
                 let mut sent=false;
-                for address in destinations{
+                for &address in destinations.iter(){
                     let c=canonical(address);
                     if !dual&&c.is_ipv6(){continue;}
                     if peers.len()>=64&&!peers.contains_key(&c){
@@ -287,7 +276,7 @@ pub async fn run(
                 if !sessions.contains_key(&id){
                     if sessions.len()>=MAX_SESSIONS {inc(&HY.capacity);continue;}
                     let Ok(permit)=slots.clone().try_acquire_owned() else{inc(&HY.capacity);continue;};
-                    let (input,queue)=mpsc::channel(8);
+                    let (input,queue)=mpsc::channel(UDP_SESSION_QUEUE);
                     workers.spawn(actor(id,queue,env.clone(),permit));
                     sessions.insert(id,Session{input,last:Instant::now()});
                 }

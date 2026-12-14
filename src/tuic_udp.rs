@@ -1,9 +1,9 @@
 use super::{bad, destination, net_error, DISSOCIATE, HEARTBEAT, PACKET, VERSION};
-use crate::stats::{inc, TUIC};
+use crate::stats::{inc, TUIC, UDP_SESSION_QUEUE};
 use crate::{
-    config::{Config, NetKind, RouteContext, Rule},
+    config::{Config, Rule},
     inbound::Target,
-    outbound::permitted_for,
+    outbound::UdpRouteCache,
     ss2022::udp::{canonical, make_egress},
 };
 use bytes::{Buf, Bytes};
@@ -249,6 +249,7 @@ async fn actor(
     let _sess_guard = crate::stats::CounterGuard::enter(&crate::stats::TABLE_UDP_SESSIONS);
     let (socket, dual) = make_egress()?;
     let mut authorized: HashMap<SocketAddr, Instant> = HashMap::new();
+    let mut route_cache = UdpRouteCache::new(env.dial);
     let mut last_outbound = None::<Instant>;
     let mut seq = 0u16;
     let mut batch: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
@@ -256,21 +257,9 @@ async fn actor(
         tokio::select! {
             req=requests.recv()=>{
                 let Some(req)=req else{break;};
-                let sniffed = if env.conf.sniff {
-                    crate::sniff::sniff_udp(req.target.port, &req.data)
-                } else {
-                    crate::sniff::Sniffed::default()
-                };
-                let ctx = RouteContext {
-                    port: req.target.port,
-                    network: Some(NetKind::Udp),
-                    inbound: Some(&env.tag),
-                    user: Some(env.account.name()),
-                    protocol: sniffed.protocol,
-                };
-                let Ok(Ok(addrs))=timeout(env.dial,permitted_for(&req.target,&env.conf,&env.rules,&ctx)).await else{inc(&TUIC.route);continue;};
+                let Some(addrs)=route_cache.resolve(&req.target,&req.data,&env.conf,&env.rules,&env.tag,env.account.name()).await else{inc(&TUIC.route);continue;};
                 let mut sent=false;
-                for ip in addrs {
+                for &ip in addrs.iter() {
                     let peer=canonical(ip);
                     if !dual&&peer.is_ipv6(){continue;}
                     if authorized.len()>=64&&!authorized.contains_key(&peer){
@@ -418,7 +407,7 @@ pub async fn run(
                         inc(&TUIC.capacity);
                         continue;
                     };
-                    let (input, rx) = mpsc::channel(8);
+                    let (input, rx) = mpsc::channel(UDP_SESSION_QUEUE);
                     let abort = actors.spawn(actor(id, mode, rx, env.clone(), permit));
                     sessions.insert(
                         id,
