@@ -1,5 +1,6 @@
 //! Budget queue storage independently of the number of sockets. Never read
 //! procfs in a packet handler. Re-evaluate headroom from the runtime timer.
+pub mod startup;
 use std::{
     ops::{Deref, DerefMut},
     sync::{
@@ -202,6 +203,9 @@ fn choose(bytes: usize, active: usize) -> usize {
 pub fn buffer(configured: usize) -> usize {
     if configured > 0 {
         return configured;
+    }
+    if let Some(p) = startup::current() {
+        return p.relay;
     }
     choose(headroom(), crate::stats::ACTIVE_TASKS.load(Relaxed))
 }

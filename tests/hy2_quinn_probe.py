@@ -30,6 +30,7 @@ if __name__ == "__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--ikeep", required=True)
     cli.add_argument("--probe", required=True)
+    cli.add_argument("--startup-tuning", action="store_true")
     args=cli.parse_args()
     binary,probe=executable(args.ikeep),executable(args.probe)
     with tempfile.TemporaryDirectory(prefix="ikeep-hy2-probe-") as d:
@@ -38,6 +39,8 @@ if __name__ == "__main__":
         mixed,port=ports(2)
         secret=secrets.token_hex(24)
         cfg=write_config(p,cert,key,mixed,port,"allow")
+        if args.startup_tuning:
+            cfg.write_text("tuning: {mode: auto}\n" + cfg.read_text())
         env={**os.environ,"IKEEP_TEST_HY2_PASSWORD":secret}
         with socketserver.ThreadingTCPServer(("127.0.0.1",0),Mirror) as tcp:
             tcp.daemon_threads=True

@@ -448,6 +448,9 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    pub tuning: Option<crate::tuning::startup::Settings>,
+    #[serde(skip)]
+    pub tuning_overrides: crate::tuning::startup::Overrides,
     pub mixed_listen: IpAddr,
     pub mixed_port: u16,
     pub mixed_tag: Option<String>,
@@ -730,6 +733,8 @@ pub struct RealityConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            tuning: None,
+            tuning_overrides: Default::default(),
             mixed_listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
             mixed_port: 7890,
             mixed_tag: None,
@@ -774,7 +779,16 @@ impl Config {
         if file.metadata()?.len() > 256 * 1024 {
             return Err(bad("configuration too large"));
         }
-        let mut conf: Self = serde_yaml_ng::from_reader(file).map_err(|e| bad(e.to_string()))?;
+        let mut input = zeroize::Zeroizing::new(Vec::new());
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, 256 * 1024 + 1), &mut input)?;
+        if input.len() > 256 * 1024 {
+            return Err(bad("configuration too large"));
+        }
+        let mut conf: Self = serde_yaml_ng::from_slice(&input).map_err(|e| bad(e.to_string()))?;
+        if conf.tuning.is_some() {
+            conf.tuning_overrides =
+                serde_yaml_ng::from_slice(&input).map_err(|e| bad(e.to_string()))?;
+        }
         if conf
             .tuic
             .iter()
@@ -784,6 +798,7 @@ impl Config {
             || !(1..=65536).contains(&conf.max_connections_per_ip)
             || !(1..=65536).contains(&conf.max_pre_auth_connections)
             || (conf.relay_buffer_bytes != 0 && !(4096..=65536).contains(&conf.relay_buffer_bytes))
+            || (conf.soft_memory_limit_bytes != 0 && conf.soft_memory_limit_bytes < 4 * 1024 * 1024)
             || conf.shutdown_drain_seconds > 60
             || [
                 conf.handshake_timeout_seconds,

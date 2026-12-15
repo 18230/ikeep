@@ -17,7 +17,9 @@ jobs:
       - run: cargo build --locked --release --bin ikeep --example quic_probe
       - run: python3 tests/tcp_congestion.py target/release/ikeep
       - run: python3 tests/smoke.py target/release/ikeep
+      - run: python3 tests/startup_tuning.py target/release/ikeep
       - run: python3 tests/all_listeners.py --ikeep target/release/ikeep
       - run: python3 tests/anytls_slow.py --ikeep target/release/ikeep
       - run: python3 tests/anytls_uot.py --ikeep target/release/ikeep
       - run: python3 tests/hy2_quinn_probe.py --ikeep target/release/ikeep --probe target/release/examples/quic_probe
+      - run: python3 tests/hy2_quinn_probe.py --ikeep target/release/ikeep --probe target/release/examples/quic_probe --startup-tuning

@@ -213,6 +213,7 @@ impl Plan {
         tracker: Arc<api::ConnectionTracker>,
     ) -> io::Result<Self> {
         let (mut conf, rules) = Config::load(path)?;
+        crate::tuning::startup::configure(&mut conf)?;
         if let Some(l) = &conf.log {
             if let Some(level) = &l.level {
                 log::parse_level(level)?;
@@ -907,6 +908,13 @@ pub async fn run(path: &str, check: bool) -> io::Result<()> {
         }
     }
     let plan = Plan::read(path, &live.users, live.tracker.clone())?;
+    if let Some(p) = crate::tuning::startup::current() {
+        if check {
+            println!("{}", p.summary());
+        } else {
+            eprintln!("{}", p.summary());
+        }
+    }
     if check {
         println!(
             "configuration OK: TCP={} UDP={} users={}",
@@ -932,7 +940,7 @@ pub async fn run(path: &str, check: bool) -> io::Result<()> {
     loop {
         tokio::select! {
         result=&mut stop=>{live.shutdown().await;return result},
-        _ = sampling.tick() => {
+        _ = sampling.tick(), if crate::tuning::startup::current().is_none() => {
             crate::tuning::refresh();
             if crate::tuning::pressure_level() >= 2 {
                 trim_memory();

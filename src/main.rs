@@ -76,6 +76,7 @@ struct CopyHalf {
     last_active: Instant,
     extra_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     fixed_cap: Option<usize>,
+    fully_reserved: bool,
     need_flush: bool,
     read_done: bool,
     write_done: bool,
@@ -91,10 +92,21 @@ impl CopyHalf {
             last_active: now,
             extra_permit: None,
             fixed_cap,
+            fully_reserved: false,
             need_flush: false,
             read_done: false,
             write_done: false,
         }
+    }
+
+    fn reserve_fixed(&mut self, size: usize) -> io::Result<()> {
+        let permit = tuning::reserve(size)
+            .ok_or_else(|| io::Error::other("relay buffer budget exhausted"))?;
+        self.extra_permit = Some(permit);
+        self.fixed_cap = Some(size);
+        self.fully_reserved = true;
+        self.buf.resize(size, 0);
+        Ok(())
     }
 
     fn park_base(&mut self) {
@@ -110,6 +122,10 @@ impl CopyHalf {
 
     fn adjust_buffer(&mut self, now: Instant) {
         if self.read_done || self.pos < self.cap {
+            return;
+        }
+        if self.fully_reserved {
+            debug_assert_eq!(self.fixed_cap, Some(self.buf.len()));
             return;
         }
         if self.fixed_cap.is_none() && now.duration_since(self.last_active) >= SHRINK_IDLE_DURATION
@@ -309,7 +325,10 @@ async fn copy_adaptive_step<S: AsyncRead + AsyncWrite + Unpin>(
             return Poll::Ready(Err(crate::stats::idle_expiry()));
         }
         // Schedule buffer shrink at SHRINK_IDLE_DURATION even if the connection stays idle.
-        let base = tuning::adaptive_step(0, tuning::pressure_level());
+        let base = tuning::startup::current().map_or_else(
+            || tuning::adaptive_step(0, tuning::pressure_level()),
+            |p| p.relay,
+        );
         let mut next_shrink: Option<Instant> = None;
         for half in [&mut *up, &mut *down] {
             if half.fixed_cap.is_none()
@@ -385,6 +404,12 @@ async fn transfer_sized<S: AsyncRead + AsyncWrite + Unpin + 'static>(
     let can_splice = false;
 
     loop {
+        // A failed Linux splice releases both buffers before falling back.
+        if let Some(profile) = tuning::startup::current() {
+            let size = fixed_cap.unwrap_or(profile.relay);
+            up.reserve_fixed(size)?;
+            down.reserve_fixed(size)?;
+        }
         let should_splice =
             copy_adaptive_step(&mut a, &mut b, &mut up, &mut down, d, can_splice).await?;
         if !should_splice {
@@ -525,6 +550,24 @@ async fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn startup_relay_keeps_size_after_idle_and_splice_fallback() {
+        let _guard = tuning::TEST_MEM_LOCK.lock().await;
+        let now = Instant::now();
+        let mut half = CopyHalf::new(Some(16384), now);
+        for _ in 0..2 {
+            half.reserve_fixed(16384).unwrap();
+            half.bytes_moved = 10 * 1024 * 1024;
+            half.adjust_buffer(now);
+            half.adjust_buffer(now + SHRINK_IDLE_DURATION);
+            half.park_base();
+            assert_eq!(half.buf.len(), 16384);
+            assert_eq!(half.extra_permit.as_ref().unwrap().num_permits(), 16384);
+            half.buf = Vec::new();
+            half.extra_permit = None;
+        }
+    }
 
     #[tokio::test]
     async fn relay_reuses_empty_buffers_but_keeps_partial_writes_private() {

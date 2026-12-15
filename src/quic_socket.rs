@@ -15,7 +15,9 @@ pub(crate) fn endpoint_config() -> EndpointConfig {
 /// scaled down when available memory headroom is tight.
 pub(crate) fn tune_udp(sock: &std::net::UdpSocket) {
     let sock_ref = socket2::SockRef::from(sock);
-    let sizes: &[usize] = if crate::tuning::headroom() >= 256 * 1024 * 1024 {
+    let sizes: &[usize] = if let Some(p) = crate::tuning::startup::current() {
+        std::slice::from_ref(&p.udp)
+    } else if crate::tuning::headroom() >= 256 * 1024 * 1024 {
         &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024]
     } else {
         &[2 * 1024 * 1024, 1024 * 1024, 512 * 1024]
@@ -64,10 +66,18 @@ pub(crate) fn configure_transport(
     down_mbps: Option<u64>,
     max_uni_streams: u32,
 ) {
-    let pressure = crate::tuning::pressure_level();
-    let active = crate::stats::QUIC_CONNECTIONS.load(Relaxed);
-    let (stream_win, conn_win, send_win, dgram) =
-        compute_initial_windows(up_mbps, down_mbps, pressure, active);
+    let (stream_win, conn_win, send_win, dgram) = if let Some(p) = crate::tuning::startup::current()
+    {
+        let w = p.quic as u32;
+        ((w / 4).max(512 * 1024), w, u64::from(w), 256 * 1024)
+    } else {
+        compute_initial_windows(
+            up_mbps,
+            down_mbps,
+            crate::tuning::pressure_level(),
+            crate::stats::QUIC_CONNECTIONS.load(Relaxed),
+        )
+    };
     tr.enable_segmentation_offload(cfg!(target_os = "linux"))
         .stream_receive_window(stream_win.into())
         .receive_window(conn_win.into())
@@ -131,6 +141,10 @@ pub(crate) fn spawn_conn_tuner(
             crate::stats::QUIC_RTT_US.store(rtt.as_micros() as u64, Relaxed);
             if d_lost > 0 {
                 crate::stats::QUIC_RETRANSMITS.fetch_add(d_lost, Relaxed);
+            }
+            // Keep RTT and loss counters available without changing flow control.
+            if crate::tuning::startup::current().is_some() {
+                continue;
             }
             let win = compute_dynamic_window(
                 st.path.cwnd,
