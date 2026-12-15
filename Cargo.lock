@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "ikeep"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "aes",
  "base64",
