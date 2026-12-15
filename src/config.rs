@@ -460,6 +460,7 @@ pub struct Config {
     pub shutdown_drain_seconds: u64,
     pub relay_buffer_bytes: usize,
     pub soft_memory_limit_bytes: usize,
+    pub tcp_congestion_control: crate::congestion::Tcp,
     pub tcp_fast_open: bool,
     pub sniff: bool,
     pub geoip_path: Option<PathBuf>,
@@ -620,6 +621,8 @@ pub struct Hysteria2Config {
     #[serde(default)]
     pub down_mbps: Option<u64>,
     #[serde(default)]
+    pub congestion_control: crate::congestion::Quic,
+    #[serde(default)]
     pub ignore_client_bandwidth: bool,
     #[serde(default)]
     pub alpn: Vec<String>,
@@ -681,7 +684,7 @@ pub struct TuicConfig {
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     #[serde(default)]
-    pub congestion_control: Option<String>,
+    pub congestion_control: Option<crate::congestion::Quic>,
     #[serde(default)]
     pub down_mbps: Option<u64>,
     #[serde(default)]
@@ -740,6 +743,7 @@ impl Default for Config {
             relay_buffer_bytes: 0,
             soft_memory_limit_bytes: 0,
             tcp_fast_open: false,
+            tcp_congestion_control: Default::default(),
             sniff: false,
             geoip_path: None,
             geosite_path: None,

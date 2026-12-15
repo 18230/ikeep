@@ -218,6 +218,7 @@ impl Plan {
                 log::parse_level(level)?;
             }
         }
+        conf.tcp_congestion_control.validate()?;
         let api = conf.api.as_ref().map(api::resolve_config).transpose()?;
         conf.router = Some(Arc::new(crate::outbound::Router::from_config_with_tracker(
             &conf, tracker,
@@ -561,6 +562,7 @@ impl Live {
         }
         // No fallible operations after this point. Only accept loops are replaced.
         log::configure(conf.log.as_ref())?;
+        conf.tcp_congestion_control.commit();
         crate::tuning::set_memory_limit(conf.soft_memory_limit_bytes);
         next.api_state.set_limit(next.limit.clone());
         next.api_state.update(&conf, &next.users).await;

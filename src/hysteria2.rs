@@ -3,7 +3,6 @@
 pub(crate) mod udp;
 use crate::endings::{mark, Stage};
 use crate::{
-    brutal::BrutalConfig,
     config::{Config, Hysteria2Config, Hysteria2MasqueradeConfig, NetKind, RouteContext, Rule},
     inbound::{authority, Target},
     outbound::connect_for,
@@ -12,8 +11,7 @@ use crate::{
 use bytes::{Buf, Bytes};
 use http::{Method, Request, Response, StatusCode};
 use quinn::{
-    congestion::BbrConfig, crypto::rustls::QuicServerConfig, Connection, Endpoint, ServerConfig,
-    TransportConfig,
+    crypto::rustls::QuicServerConfig, Connection, Endpoint, ServerConfig, TransportConfig,
 };
 use sha2::{Digest, Sha256};
 use std::{io, sync::Arc, time::Duration};
@@ -135,13 +133,11 @@ impl Server {
             quinn::IdleTimeout::try_from(Duration::from_secs(idle_seconds.max(2)))
                 .map_err(net_error)?,
         ));
-        if let Some(down_mbps) = opts.down_mbps.filter(|&m| m > 0) {
-            tr.congestion_controller_factory(Arc::new(BrutalConfig::new(
-                down_mbps.saturating_mul(125_000),
-            )));
-        } else {
-            tr.congestion_controller_factory(Arc::new(BbrConfig::default()));
-        }
+        opts.congestion_control.configure(
+            &mut tr,
+            crate::congestion::Protocol::Hysteria2,
+            opts.down_mbps,
+        )?;
         crate::quic_socket::configure_transport(&mut tr, opts.up_mbps, opts.down_mbps, 16);
         config.transport_config(Arc::new(tr));
         Ok(Self {
@@ -370,6 +366,7 @@ async fn proxy_masquerade<T: h3::quic::BidiStream<Bytes>>(
         let addrs = tokio::net::lookup_host((target.host.as_str(), target.port)).await?;
         for addr in addrs.take(8) {
             if let Ok(s) = TcpStream::connect(addr).await {
+                crate::congestion::apply_tcp(&s);
                 let _ = s.set_nodelay(true);
                 return Ok::<_, io::Error>(s);
             }

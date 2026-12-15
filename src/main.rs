@@ -5,6 +5,7 @@ mod anytls;
 mod api;
 mod brutal;
 mod config;
+mod congestion;
 mod dns;
 mod endings;
 mod fallback;
@@ -413,6 +414,7 @@ async fn transfer_sized<S: AsyncRead + AsyncWrite + Unpin + 'static>(
 }
 
 pub(crate) fn tune_tcp(s: &tokio::net::TcpStream) {
+    congestion::apply_tcp(s);
     let _ = s.set_nodelay(true);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(60))

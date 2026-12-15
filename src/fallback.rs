@@ -256,6 +256,7 @@ pub(crate) async fn connect_upstream_with_pp(
         let addrs = tokio::net::lookup_host((target.host.as_str(), target.port)).await?;
         for addr in addrs.take(8) {
             if let Ok(s) = TcpStream::connect(addr).await {
+                crate::congestion::apply_tcp(&s);
                 s.set_nodelay(true)?;
                 return Ok::<_, io::Error>(s);
             }

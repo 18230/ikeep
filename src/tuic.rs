@@ -9,9 +9,7 @@ use crate::{
     trojan::make_quic_tls_config,
 };
 use quinn::{
-    congestion::{BbrConfig, CubicConfig, NewRenoConfig},
-    crypto::rustls::QuicServerConfig,
-    Connection, Endpoint, ServerConfig, TransportConfig,
+    crypto::rustls::QuicServerConfig, Connection, Endpoint, ServerConfig, TransportConfig,
 };
 use std::{io, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
@@ -97,27 +95,11 @@ impl Server {
             quinn::IdleTimeout::try_from(Duration::from_secs(idle_seconds.max(2)))
                 .map_err(net_error)?,
         ));
-        match conf.congestion_control.as_deref().unwrap_or("cubic") {
-            "cubic" => {
-                transport.congestion_controller_factory(Arc::new(CubicConfig::default()));
-            }
-            "bbr" => {
-                transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
-            }
-            "new_reno" | "new-reno" => {
-                transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
-            }
-            "brutal" => {
-                let down = conf
-                    .down_mbps
-                    .filter(|&m| m > 0)
-                    .ok_or_else(|| bad("TUIC brutal congestion-control requires down-mbps > 0"))?;
-                transport.congestion_controller_factory(Arc::new(
-                    crate::brutal::BrutalConfig::new(down.saturating_mul(125_000)),
-                ));
-            }
-            _ => return Err(bad("unsupported TUIC congestion-control")),
-        }
+        conf.congestion_control.unwrap_or_default().configure(
+            &mut transport,
+            crate::congestion::Protocol::Tuic,
+            conf.down_mbps,
+        )?;
         crate::quic_socket::configure_transport(&mut transport, None, conf.down_mbps, 1024);
         quic.transport_config(Arc::new(transport));
         Ok(Self {

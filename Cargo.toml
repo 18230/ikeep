@@ -1,6 +1,6 @@
 [package]
 name = "ikeep"
-version = "0.9.5"
+version = "0.9.6"
 edition = "2021"
 description = "Lightweight, high-performance proxy server written in Rust and Tokio"
 authors = ["Devkeep <devkeep@163.com>"]

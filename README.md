@@ -1,4 +1,4 @@
-# ikeep 0.9.5
+# ikeep 0.9.6
 
 ikeep is a lightweight, high-performance proxy server written in Rust and Tokio. It is designed for production node deployments and supports clients compatible with **mihomo (Clash.Meta)**, **Xray-core**, **shadowsocks-rust**, **Hysteria2**, **AnyTLS**, and **TUIC**.
 
@@ -41,6 +41,22 @@ ikeep /etc/ikeep/config.yaml
 - Send `SIGUSR1` to print user/protocol counters.
 - [Termination counters for all seven protocols](docs/protocol-endings.md) separate completed connections, idle expiry, interruptions, denials and failures.
 
+## Congestion control
+
+All settings are optional. Omitting a setting has the same effect as `auto`, which selects the existing default at configuration time. It does not switch algorithms during a connection.
+
+| Setting | Default behavior | Explicit choices |
+|---|---|---|
+| Top-level `tcp-congestion-control` | Keep the kernel default | Linux only, `bbr`, `cubic`, `reno` |
+| Hysteria2 listener `congestion-control` | Brutal with positive `down-mbps`, otherwise BBR | `cubic`, `bbr`, `new-reno`, `brutal` |
+| TUIC listener `congestion-control` | CUBIC | `cubic`, `bbr`, `new-reno`, `brutal` |
+
+An explicit QUIC algorithm takes precedence over bandwidth-based selection. Both protocols also accept `new_reno`. Brutal requires positive `down-mbps`. With a different algorithm this value still informs QUIC window sizing.
+
+TCP selection applies to new accepted proxy sockets and TCP dials, including the outbound TCP leg of a QUIC stream. It leaves host settings and other programs unchanged. Check explicit TCP modes on the destination host under the service account with `ikeep --check config.yaml`. Unavailable algorithms cause configuration validation to fail. If a later socket cannot apply the setting, iKeep retains the kernel setting and logs a warning once per configuration.
+
+After a successful SIGHUP reload, new TCP sockets and new QUIC connections use the new settings. Existing QUIC connections keep their controller, including for new streams. Reconnect the client to test a change immediately.
+
 ## REALITY UDP compatibility
 
 The VLESS inbound detects the packet format automatically. Mihomo clients can keep their default XUDP setting or select `packet-encoding: packetaddr`. Both work with Vision on a direct TCP transport. Native VLESS UDP uses a fixed destination without Vision.
@@ -55,6 +71,7 @@ The VLESS inbound detects the packet format automatically. Mihomo clients can ke
 mixed-listen: 127.0.0.1
 mixed-port: 7890
 tcp-fast-open: true
+tcp-congestion-control: auto
 sniff: true
 geoip-path: geoip.dat
 geosite-path: geosite.dat
@@ -110,6 +127,7 @@ hysteria2:
     password-env: IKEEP_HY2_PW
     certificate: certs/fullchain.pem
     private-key: certs/privkey.pem
+    congestion-control: auto
     up-mbps: 200
     down-mbps: 500
     obfs:
