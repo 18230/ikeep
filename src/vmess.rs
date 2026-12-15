@@ -652,25 +652,33 @@ async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
     let clock = Idle::new();
     let a = async {
         let mut buf = Vec::new();
-        while rx.read(&mut read, &mut buf).await? {
-            down.write_all(&buf).await?;
+        while rx
+            .read(&mut read, &mut buf)
+            .await
+            .map_err(crate::endings::client)?
+        {
+            down.write_all(&buf)
+                .await
+                .map_err(crate::endings::upstream)?;
             clock.activity();
         }
-        down.shutdown().await
+        down.shutdown().await.map_err(crate::endings::upstream)
     };
     let b = async {
         // Use the available frame budget, including worst-case optional padding.
         let mut raw = vec![0; MAX_FRAME - TAG - if tx.padding { 63 } else { 0 }];
         let mut buf = Vec::with_capacity(MAX_FRAME + 2);
         loop {
-            let n = up.read(&mut raw).await?;
-            tx.write(&mut write, &raw[..n], &mut buf).await?;
+            let n = up.read(&mut raw).await.map_err(crate::endings::upstream)?;
+            tx.write(&mut write, &raw[..n], &mut buf)
+                .await
+                .map_err(crate::endings::client)?;
             if n == 0 {
                 break;
             }
             clock.activity();
         }
-        write.shutdown().await
+        write.shutdown().await.map_err(crate::endings::client)
     };
     tokio::select! {
         r=async{tokio::try_join!(a,b)}=>r.map(|_|()),
@@ -725,7 +733,11 @@ async fn relay_udp<S: AsyncRead + AsyncWrite + Unpin>(
     let clock = Idle::new();
     let a = async {
         let mut buf = Vec::new();
-        while rx.read(&mut read, &mut buf).await? {
+        while rx
+            .read(&mut read, &mut buf)
+            .await
+            .map_err(crate::endings::client)?
+        {
             crate::stats::VM.send_connected_out(&udp, &buf).await?;
             account.upload(buf.len());
             clock.activity();
@@ -736,13 +748,18 @@ async fn relay_udp<S: AsyncRead + AsyncWrite + Unpin>(
         let mut data = vec![0; MAX_FRAME];
         let mut buf = Vec::new();
         loop {
-            let n = udp.recv(&mut data).await?;
+            let n = udp
+                .recv(&mut data)
+                .await
+                .map_err(crate::endings::upstream)?;
             if n == 0 || n > MAX_FRAME - TAG - 63 {
                 crate::stats::inc(&crate::stats::VM.send);
                 continue;
             }
             account.download(n);
-            tx.write(&mut write, &data[..n], &mut buf).await?;
+            tx.write(&mut write, &data[..n], &mut buf)
+                .await
+                .map_err(crate::endings::client)?;
             clock.activity();
         }
     };

@@ -962,9 +962,12 @@ impl ReadCore {
                                             self.read_eof = true;
                                             return Poll::Ready(Ok(()));
                                         }
-                                        return Poll::Ready(Err(io::Error::new(
-                                            io::ErrorKind::ConnectionReset,
-                                            "TLS 1.3 fatal alert received",
+                                        return Poll::Ready(Err(crate::endings::tagged(
+                                            crate::endings::Reason::TlsAlert,
+                                            io::Error::new(
+                                                io::ErrorKind::ConnectionReset,
+                                                "TLS 1.3 fatal alert received",
+                                            ),
                                         )));
                                     }
                                     0x16 => {

@@ -1615,38 +1615,52 @@ where
         while !direct {
             if first {
                 let mut lead = [0u8; 16];
-                let n = cr.read(&mut lead[..1]).await?;
+                let n = cr
+                    .read(&mut lead[..1])
+                    .await
+                    .map_err(crate::endings::client)?;
                 if n == 0 {
-                    return uw.shutdown().await;
+                    return uw.shutdown().await.map_err(crate::endings::upstream);
                 }
-                cr.read_exact(&mut lead[1..]).await?;
+                cr.read_exact(&mut lead[1..])
+                    .await
+                    .map_err(crate::endings::client)?;
                 if !bool::from(lead.ct_eq(user_uuid)) {
                     return Err(auth_error());
                 }
                 first = false;
             }
             let mut hdr = [0u8; 5];
-            let n = cr.read(&mut hdr[..1]).await?;
+            let n = cr
+                .read(&mut hdr[..1])
+                .await
+                .map_err(crate::endings::client)?;
             if n == 0 {
-                return uw.shutdown().await;
+                return uw.shutdown().await.map_err(crate::endings::upstream);
             }
-            cr.read_exact(&mut hdr[1..]).await?;
+            cr.read_exact(&mut hdr[1..])
+                .await
+                .map_err(crate::endings::client)?;
             let cmd = hdr[0];
             let content_len = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;
             let padding_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
             if content_len > 0 {
                 buf.resize(content_len, 0);
-                cr.read_exact(&mut buf).await?;
+                cr.read_exact(&mut buf)
+                    .await
+                    .map_err(crate::endings::client)?;
                 if let Some(acc) = up_account {
                     acc.check()?;
                     acc.record(true, buf.len());
                 }
-                uw.write_all(&buf).await?;
+                uw.write_all(&buf).await.map_err(crate::endings::upstream)?;
                 mark();
             }
             if padding_len > 0 {
                 buf.resize(padding_len, 0);
-                cr.read_exact(&mut buf).await?;
+                cr.read_exact(&mut buf)
+                    .await
+                    .map_err(crate::endings::client)?;
             }
             match cmd {
                 VISION_CONTINUE => {}
@@ -1665,19 +1679,25 @@ where
             #[cfg(target_os = "linux")]
             if let (Some(c_tcp), Some(u_tcp)) = (cr.drained_tcp(), uw.raw_tcp()) {
                 if let Ok(pipe) = crate::splice::Pipe::new() {
-                    crate::splice::one_way_with_pipe(pipe, c_tcp, u_tcp, |n| {
-                        mark();
-                        if let Some(acc) = up_account {
-                            acc.check()?;
-                            acc.record(true, n);
-                        }
-                        Ok(())
-                    })
+                    crate::splice::one_way_with_pipe(
+                        pipe,
+                        crate::endings::Side::Client,
+                        c_tcp,
+                        u_tcp,
+                        |n| {
+                            mark();
+                            if let Some(acc) = up_account {
+                                acc.check()?;
+                                acc.record(true, n);
+                            }
+                            Ok(())
+                        },
+                    )
                     .await?;
-                    return uw.shutdown().await;
+                    return uw.shutdown().await.map_err(crate::endings::upstream);
                 }
             }
-            let n = cr.read(&mut raw).await?;
+            let n = cr.read(&mut raw).await.map_err(crate::endings::client)?;
             if n == 0 {
                 break;
             }
@@ -1685,10 +1705,12 @@ where
                 acc.check()?;
                 acc.record(true, n);
             }
-            uw.write_all(&raw[..n]).await?;
+            uw.write_all(&raw[..n])
+                .await
+                .map_err(crate::endings::upstream)?;
             mark();
         }
-        uw.shutdown().await
+        uw.shutdown().await.map_err(crate::endings::upstream)
     };
 
     let download = async {
@@ -1703,21 +1725,30 @@ where
             if direct {
                 if let (Some(u_tcp), Some(c_tcp)) = (ur.raw_tcp(), cw.drained_tcp()) {
                     if let Ok(pipe) = crate::splice::Pipe::new() {
-                        crate::splice::one_way_with_pipe(pipe, u_tcp, c_tcp, |n| {
-                            mark();
-                            if let Some(acc) = dl_account {
-                                acc.check()?;
-                                acc.record(false, n);
-                            }
-                            Ok(())
-                        })
+                        crate::splice::one_way_with_pipe(
+                            pipe,
+                            crate::endings::Side::Upstream,
+                            u_tcp,
+                            c_tcp,
+                            |n| {
+                                mark();
+                                if let Some(acc) = dl_account {
+                                    acc.check()?;
+                                    acc.record(false, n);
+                                }
+                                Ok(())
+                            },
+                        )
                         .await?;
-                        return cw.shutdown().await;
+                        return cw.shutdown().await.map_err(crate::endings::client);
                     }
                 }
             }
             let max_read = if direct { raw.len() } else { 8192 - 21 };
-            let n = ur.read(&mut raw[..max_read]).await?;
+            let n = ur
+                .read(&mut raw[..max_read])
+                .await
+                .map_err(crate::endings::upstream)?;
             if n == 0 {
                 break;
             }
@@ -1726,7 +1757,9 @@ where
                 acc.record(false, n);
             }
             if direct {
-                cw.write_all(&raw[..n]).await?;
+                cw.write_all(&raw[..n])
+                    .await
+                    .map_err(crate::endings::client)?;
                 mark();
                 continue;
             }
@@ -1767,8 +1800,8 @@ where
             if pad_len > 0 {
                 let _ = rng.fill(&mut wire[start..]);
             }
-            cw.write_all(&wire).await?;
-            cw.flush().await?;
+            cw.write_all(&wire).await.map_err(crate::endings::client)?;
+            cw.flush().await.map_err(crate::endings::client)?;
             if direct_raw_tls {
                 cw.enable_direct();
                 wire.clear();
@@ -1776,7 +1809,7 @@ where
             }
             mark();
         }
-        cw.shutdown().await
+        cw.shutdown().await.map_err(crate::endings::client)
     };
 
     let deadline = async {
@@ -1811,16 +1844,25 @@ async fn relay_udp<S: AsyncRead + AsyncWrite + Unpin>(
         let mut data = Vec::new();
         loop {
             let mut l = [0; 2];
-            if read.read(&mut l[..1]).await? == 0 {
+            if read
+                .read(&mut l[..1])
+                .await
+                .map_err(crate::endings::client)?
+                == 0
+            {
                 return Ok::<_, io::Error>(());
             }
-            read.read_exact(&mut l[1..]).await?;
+            read.read_exact(&mut l[1..])
+                .await
+                .map_err(crate::endings::client)?;
             let n = u16::from_be_bytes(l) as usize;
             if n > MAX_UDP {
                 return Err(bad("VLESS UDP input too large"));
             }
             data.resize(n, 0);
-            read.read_exact(&mut data).await?;
+            read.read_exact(&mut data)
+                .await
+                .map_err(crate::endings::client)?;
             crate::stats::REALITY
                 .send_connected_out(&udp, &data)
                 .await?;
@@ -1831,15 +1873,24 @@ async fn relay_udp<S: AsyncRead + AsyncWrite + Unpin>(
     let recv = async {
         let mut data = vec![0; MAX_UDP + 1];
         loop {
-            let n = udp.recv(&mut data).await?;
+            let n = udp
+                .recv(&mut data)
+                .await
+                .map_err(crate::endings::upstream)?;
             if n > MAX_UDP {
                 crate::stats::inc(&crate::stats::REALITY.send);
                 continue;
             }
             account.download(n);
-            write.write_u16(n as u16).await?;
-            write.write_all(&data[..n]).await?;
-            write.flush().await?;
+            write
+                .write_u16(n as u16)
+                .await
+                .map_err(crate::endings::client)?;
+            write
+                .write_all(&data[..n])
+                .await
+                .map_err(crate::endings::client)?;
+            write.flush().await.map_err(crate::endings::client)?;
             mark();
         }
     };

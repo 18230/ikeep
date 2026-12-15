@@ -494,26 +494,37 @@ async fn relay(
     } = h;
     let send = async {
         if !payload.is_empty() {
-            uw.write_all(&payload).await?;
+            uw.write_all(&payload)
+                .await
+                .map_err(crate::endings::upstream)?;
             mark();
         }
         drop(payload);
         let mut buf = Vec::new();
         let mut length = [0u8; 2 + TAG];
         loop {
-            if cr.read(&mut length[..1]).await? == 0 {
+            if cr
+                .read(&mut length[..1])
+                .await
+                .map_err(crate::endings::client)?
+                == 0
+            {
                 break;
             }
-            cr.read_exact(&mut length[1..]).await?;
+            cr.read_exact(&mut length[1..])
+                .await
+                .map_err(crate::endings::client)?;
             rx.open_slice(&mut length)?;
             let n = u16::from_be_bytes([length[0], length[1]]) as usize;
-            encrypted_exact(&mut cr, &mut rx, &mut buf, n).await?;
+            encrypted_exact(&mut cr, &mut rx, &mut buf, n)
+                .await
+                .map_err(crate::endings::client)?;
             if n > 0 {
-                uw.write_all(&buf).await?;
+                uw.write_all(&buf).await.map_err(crate::endings::upstream)?;
                 mark();
             }
         }
-        uw.shutdown().await
+        uw.shutdown().await.map_err(crate::endings::upstream)
     };
     let receive = async {
         // Read directly into the output frame, reserving room for the longest
@@ -522,7 +533,10 @@ async fn relay(
         let mut first = true;
         let mut wire = vec![0; PREFIX + CHUNK + TAG];
         loop {
-            let n = ur.read(&mut wire[PREFIX..PREFIX + CHUNK]).await?;
+            let n = ur
+                .read(&mut wire[PREFIX..PREFIX + CHUNK])
+                .await
+                .map_err(crate::endings::upstream)?;
             if n == 0 {
                 break;
             }
@@ -547,10 +561,12 @@ async fn relay(
             };
             let end = PREFIX + n + TAG;
             tx.seal(&mut wire[PREFIX..end])?;
-            cw.write_all(&wire[start..end]).await?;
+            cw.write_all(&wire[start..end])
+                .await
+                .map_err(crate::endings::client)?;
             mark();
         }
-        cw.shutdown().await
+        cw.shutdown().await.map_err(crate::endings::client)
     };
     let expiry = async {
         loop {

@@ -1050,7 +1050,7 @@ async fn mux_udp(
                 match got {
                     Err(_) => return Err(crate::stats::idle_expiry()),
                     Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                    Ok(Err(e)) => return Err(e),
+                    Ok(Err(e)) => return Err(crate::endings::client(e)),
                     Ok(Ok((dst_opt, len))) => {
                         let peer = if let Some(fixed) = fixed_peer {
                             fixed
@@ -1102,7 +1102,7 @@ async fn mux_udp(
                 }
             }
             got = recv_v4 => {
-                let (n, from) = got?;
+                let (n, from) = got.map_err(crate::endings::upstream)?;
                 if packet_addr && !allowed_peers.contains(&from) {
                     continue;
                 }
@@ -1120,10 +1120,10 @@ async fn mux_udp(
                 out_frame.extend_from_slice(&(n as u16).to_be_bytes());
                 out_frame.extend_from_slice(&pkt_buf_v4[..n]);
                 account.download(n);
-                stream.write_all(&out_frame).await?;
+                stream.write_all(&out_frame).await.map_err(crate::endings::client)?;
             }
             got = recv_v6 => {
-                let (n, from) = got?;
+                let (n, from) = got.map_err(crate::endings::upstream)?;
                 if packet_addr && !allowed_peers.contains(&from) {
                     continue;
                 }
@@ -1141,7 +1141,7 @@ async fn mux_udp(
                 out_frame.extend_from_slice(&(n as u16).to_be_bytes());
                 out_frame.extend_from_slice(&pkt_buf_v6[..n]);
                 account.download(n);
-                stream.write_all(&out_frame).await?;
+                stream.write_all(&out_frame).await.map_err(crate::endings::client)?;
             }
         }
     }

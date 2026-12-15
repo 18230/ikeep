@@ -56,7 +56,7 @@ impl Stats {
         if result.is_err() {
             inc(&self.send);
         }
-        result
+        result.map_err(crate::endings::upstream)
     }
     pub fn enqueue<T>(&self, tx: &mpsc::Sender<T>, value: T) -> bool {
         match tx.try_send(value) {

@@ -12,7 +12,7 @@ import time
 import uuid
 
 from trojan_interop import (HOST, NAME, exchange, executable, issue_cert, local_origin,
-                            ports, process, ready, receive)
+                            ports, process, ready, receive, upstream_reset)
 
 
 def metrics(api):
@@ -92,6 +92,7 @@ def run(args, path, origin, blocked):
                     try:
                         ready(proc, socks)
                         assert exchange(socks, origin.server_address[1], False, 16384) == "verified"
+                        upstream_reset(socks)
                         if name in ("ss2022", "hysteria2", "tuic"):
                             udp_echo(socks)
                         assert exchange(socks, blocked.server_address[1], False, 64) != "verified"
@@ -107,7 +108,9 @@ def run(args, path, origin, blocked):
                 if name == "smux":
                     scope = "mux_stream"
                 events = [line for line in lines if f'scope="{scope}"' in line]
-                assert sum(int(line.split()[-1]) for line in events if 'stage="relay"' in line) == 1
+                assert sum(int(line.split()[-1]) for line in events if 'stage="relay"' in line) == 2
+                assert any('class="interrupted",stage="relay",reason="upstream_reset"} 1' in line
+                           for line in events), events
                 assert any('class="denied",stage="dial",reason="policy_denied"' in line for line in events)
                 assert not any('class="failed"' in line for line in lines)
                 if name in ("hysteria2", "tuic"):

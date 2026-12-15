@@ -18,6 +18,7 @@ import shutil
 import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -201,6 +202,32 @@ def xray_profile(socks, tls_port, ca, name, password):
                                               "certificates": [{"usage": "verify", "certificateFile": str(ca)}]
                                           }}}],
     }
+
+
+def upstream_reset(socks):
+    """Reset an established target connection while keeping the SOCKS client open."""
+    with socket.socket() as listener, socket.create_connection((HOST, socks), 6) as sock:
+        listener.bind((HOST, 0))
+        listener.listen()
+        listener.settimeout(6)
+        sock.sendall(b"\x05\x01\x00")
+        assert receive(sock, 2) == b"\x05\x00"
+        sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(HOST)
+                     + listener.getsockname()[1].to_bytes(2, "big"))
+        reply = receive(sock, 4)
+        assert reply[:2] == b"\x05\x00"
+        receive(sock, {1: 6, 4: 18}[reply[3]])
+        sock.sendall(b"ping")
+        with listener.accept()[0] as peer:
+            peer.settimeout(6)
+            assert receive(peer, 4) == b"ping"
+            peer.sendall(b"pong")
+            assert receive(sock, 4) == b"pong"
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        try:
+            assert sock.recv(1) == b""
+        except ConnectionResetError:
+            pass
 
 
 def exchange(port, dst_port, domain, size):

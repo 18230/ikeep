@@ -276,17 +276,14 @@ async fn handle(
                         streams.spawn(async move {
                             let result = crate::stats::TUIC
                                 .stream
-                                .observe(
-                                    Stage::Command,
-                                    open(
-                                        tokio::io::join(recv, send),
-                                        &conf,
-                                        &rules,
-                                        &tag,
-                                        permit,
-                                        account,
-                                    ),
-                                )
+                                .observe_quic_stream(open(
+                                    tokio::io::join(recv, send),
+                                    &conf,
+                                    &rules,
+                                    &tag,
+                                    permit,
+                                    account,
+                                ))
                                 .await;
                             if result.as_ref().is_err_and(|e| !crate::stats::is_idle(e)) {
                                 crate::stats::inc(&crate::stats::TUIC.errors);

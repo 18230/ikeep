@@ -515,7 +515,7 @@ impl Associations {
                     }
                     tokio::select! {
                         _=tokio::time::sleep_until(deadline)=>return Err(crate::stats::idle_expiry()),
-                        value=&mut next=>break value?,
+                        value=&mut next=>break value.map_err(crate::endings::client)?,
                         (i,result)=relay.recv()=>{
                             let Ok((mut output,n,addr))=result else{relay.routes.swap_remove(i);continue};
                             if n>MAX_PAYLOAD{inc(&REALITY.send);continue}
@@ -526,7 +526,7 @@ impl Associations {
                             timeout(idle,async{
                                 wr.write_all(&output[start..PREFIX+n]).await?;
                                 wr.flush().await
-                            }).await??;
+                            }).await?.map_err(crate::endings::client)?;
                             account.download(n);
                             route.last=Instant::now();
                             if let Some(s)=relay.sessions.get_mut(&route.id){s.last=route.last;}
@@ -549,7 +549,8 @@ impl Associations {
                     wr.write_all(&[0, 4, hi, lo, END, ERROR]).await?;
                     wr.flush().await
                 })
-                .await??;
+                .await?
+                .map_err(crate::endings::client)?;
                 continue;
             }
             let offset = frame.offset;

@@ -13,7 +13,7 @@ import time
 import uuid
 
 from reality_interop import KEY_ENV, UUID_ENV, config, keypair, profile
-from trojan_interop import HOST, exchange, executable, local_origin, ports, process, ready, receive
+from trojan_interop import HOST, exchange, executable, local_origin, ports, process, ready, receive, upstream_reset
 
 
 def metrics(port):
@@ -95,6 +95,23 @@ def main(ikeep, xray, tmp, baseline):
                 row = next(x for x in log.read_text().splitlines() if 'scope=connection' in x)
                 assert 'normal=1 idle=1 interrupted=0 denied=0 failed=1' in row
                 print(row)
+                upstream_reset(socks)
+                resets = metrics(api)
+                assert resets.get('relay_upstream_reset') == 1, resets
+                assert resets['errors'] == 2, resets
+                print('after upstream reset', resets)
+                vision_port = ports(1)[0]
+                vision = profile(vision_port, port, uid, public, sid, False)
+                vision['outbounds'][0]['settings']['flow'] = 'xtls-rprx-vision'
+                vision_file = tmp / 'vision.json'
+                vision_file.write_text(json.dumps(vision))
+                with process([xray, 'run', '-c', str(vision_file)], tmp, 'vision') as (v, _):
+                    ready(v, vision_port)
+                    upstream_reset(vision_port)
+                    resets = metrics(api)
+                    assert resets.get('vision_upstream_reset') == 1, resets
+                    assert resets['errors'] == 3, resets
+                    print('after Vision reset', resets)
                 # An explicit rule rejection must be distinct from a failed dial.
                 with local_origin() as denied:
                     policy = config(port, mixed, 'reject', sid)
@@ -110,7 +127,7 @@ def main(ikeep, xray, tmp, baseline):
                 time.sleep(.2)
                 blocked = metrics(api)
                 assert blocked.get('dial_policy_denied') == 1, blocked
-                assert blocked['errors'] == 2 and blocked['relay_idle'] == 1
+                assert blocked['errors'] == 4 and blocked['relay_idle'] == 1
                 print('after rule denial', blocked)
 
 

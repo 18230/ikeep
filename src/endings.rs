@@ -22,6 +22,10 @@ labels!(Reason {
     Complete => "complete", Idle => "idle", Timeout => "timeout",
     AuthDenied => "auth_denied", PolicyDenied => "policy_denied",
     Unavailable => "unavailable", Permission => "permission_denied",
+    ClientReset => "client_reset", ClientStopped => "client_stopped",
+    UpstreamReset => "upstream_reset", QuicConnectionLost => "quic_connection_lost",
+    ZeroRttRejected => "zero_rtt_rejected",
+    QuicReset => "quic_reset", H2Reset => "h2_reset", TlsAlert => "tls_alert",
     Reset => "reset", Aborted => "aborted", BrokenPipe => "broken_pipe",
     Truncated => "unexpected_eof", Invalid => "invalid_data", Refused => "refused",
     WorkerExit => "worker_exit", Cancelled => "cancelled", Capacity => "capacity",
@@ -38,9 +42,19 @@ impl Reason {
         match self {
             Self::Complete => Class::Normal,
             Self::Idle => Class::Idle,
-            Self::Cancelled | Self::Reset | Self::Aborted | Self::BrokenPipe | Self::Truncated => {
-                Class::Interrupted
-            }
+            Self::ClientReset
+            | Self::ClientStopped
+            | Self::UpstreamReset
+            | Self::QuicConnectionLost
+            | Self::ZeroRttRejected
+            | Self::Cancelled
+            | Self::QuicReset
+            | Self::H2Reset
+            | Self::TlsAlert
+            | Self::Reset
+            | Self::Aborted
+            | Self::BrokenPipe
+            | Self::Truncated => Class::Interrupted,
             Self::Capacity | Self::AuthDenied | Self::PolicyDenied | Self::Permission => {
                 Class::Denied
             }
@@ -54,11 +68,75 @@ impl Reason {
     }
 }
 
+// Carry the endpoint with the returned error, never in mutable task state.
+// The winning I/O operation alone determines the ending of a duplex relay.
+#[derive(Debug)]
+struct Reset {
+    reason: Reason,
+    source: io::Error,
+}
+impl std::fmt::Display for Reset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+impl std::error::Error for Reset {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Side {
+    Client,
+    Upstream,
+}
+impl Side {
+    pub(crate) fn opposite(self) -> Self {
+        match self {
+            Self::Client => Self::Upstream,
+            Self::Upstream => Self::Client,
+        }
+    }
+    pub(crate) fn tag(self, e: io::Error) -> io::Error {
+        // Preserve typed transport errors (including Quinn) for their own classifier.
+        if e.kind() != io::ErrorKind::ConnectionReset || e.get_ref().is_some() {
+            return e;
+        }
+        tagged(
+            match self {
+                Self::Client => Reason::ClientReset,
+                Self::Upstream => Reason::UpstreamReset,
+            },
+            e,
+        )
+    }
+}
+pub(crate) fn client(e: io::Error) -> io::Error {
+    Side::Client.tag(e)
+}
+pub(crate) fn upstream(e: io::Error) -> io::Error {
+    Side::Upstream.tag(e)
+}
+pub(crate) fn tagged(reason: Reason, source: io::Error) -> io::Error {
+    io::Error::new(source.kind(), Reset { reason, source })
+}
+
 fn reason(stage: Stage, result: &io::Result<()>) -> Reason {
     use io::ErrorKind as K;
     let Err(e) = result else {
         return Reason::Complete;
     };
+    if let Some(inner) = e.get_ref() {
+        if let Some(reset) = inner.downcast_ref::<Reset>() {
+            return reset.reason;
+        }
+        if let Some(h2) = inner.downcast_ref::<::h2::Error>() {
+            if h2.is_reset() {
+                return Reason::H2Reset;
+            }
+        }
+    }
     match e.kind() {
         K::TimedOut if crate::stats::is_idle(e) => Reason::Idle,
         K::TimedOut => Reason::Timeout,
@@ -67,6 +145,21 @@ fn reason(stage: Stage, result: &io::Result<()>) -> Reason {
             Stage::Auth | Stage::Hello | Stage::Request => Reason::AuthDenied,
             Stage::Dial => Reason::PolicyDenied,
             _ => Reason::Permission,
+        },
+        // These phases have only inbound socket I/O. Mixed phases must tag
+        // the failing operation explicitly, including fallback and Vision.
+        K::ConnectionReset if e.raw_os_error().is_some() => match stage {
+            Stage::Setup
+            | Stage::Hello
+            | Stage::Tls
+            | Stage::Auth
+            | Stage::Transport
+            | Stage::Request
+            | Stage::Command
+            | Stage::Reply
+            | Stage::Mux => Reason::ClientReset,
+            Stage::Dial => Reason::UpstreamReset,
+            _ => Reason::Reset,
         },
         K::ConnectionReset => Reason::Reset,
         K::ConnectionAborted => Reason::Aborted,
@@ -77,6 +170,28 @@ fn reason(stage: Stage, result: &io::Result<()>) -> Reason {
         _ if stage == Stage::Dial => Reason::Unavailable,
         _ => Reason::Other,
     }
+}
+
+// Only for HY2/TUIC bidirectional streams. Quinn preserves the stream error
+// inside io::Error. The other end of a relay is the outbound transport.
+fn quic_stream_reason(stage: Stage, result: &io::Result<()>) -> Reason {
+    use quinn::{ReadError as R, WriteError as W};
+    if let Err(e) = result {
+        if let Some(inner) = e.get_ref() {
+            match (inner.downcast_ref::<R>(), inner.downcast_ref::<W>()) {
+                (Some(R::Reset(_)), _) => return Reason::ClientReset,
+                (_, Some(W::Stopped(_))) => return Reason::ClientStopped,
+                (Some(R::ConnectionLost(_)), _) | (_, Some(W::ConnectionLost(_))) => {
+                    return Reason::QuicConnectionLost;
+                }
+                (Some(R::ZeroRttRejected), _) | (_, Some(W::ZeroRttRejected)) => {
+                    return Reason::ZeroRttRejected;
+                }
+                _ => {}
+            }
+        }
+    }
+    reason(stage, result)
 }
 
 const N: usize = Reason::LABELS.len();
@@ -152,7 +267,10 @@ pub(crate) fn quic_session(result: io::Result<()>, conn: &quinn::Connection) -> 
         }
         Some(E::LocallyClosed) => Ok(()),
         Some(E::TimedOut) => Err(crate::stats::idle_expiry()),
-        Some(E::Reset) => Err(io::ErrorKind::ConnectionReset.into()),
+        Some(E::Reset) => Err(tagged(
+            Reason::QuicReset,
+            io::ErrorKind::ConnectionReset.into(),
+        )),
         _ => result,
     }
 }
@@ -163,6 +281,23 @@ impl Endings {
         stage: Stage,
         work: impl std::future::Future<Output = io::Result<()>>,
     ) -> io::Result<()> {
+        self.observe_with(stage, work, reason).await
+    }
+
+    pub(crate) async fn observe_quic_stream(
+        &'static self,
+        work: impl std::future::Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        self.observe_with(Stage::Command, work, quic_stream_reason)
+            .await
+    }
+
+    async fn observe_with(
+        &'static self,
+        stage: Stage,
+        work: impl std::future::Future<Output = io::Result<()>>,
+        classify: impl FnOnce(Stage, &io::Result<()>) -> Reason,
+    ) -> io::Result<()> {
         let active = Active {
             counts: self,
             stage: stage.into(),
@@ -172,7 +307,8 @@ impl Endings {
             .scope(active, async move {
                 let result = work.await;
                 CURRENT.with(|a| {
-                    self.record(a.stage.get(), &result);
+                    let stage = a.stage.get();
+                    self.add(stage, classify(stage, &result));
                     a.done.set(true);
                 });
                 result
@@ -269,6 +405,74 @@ pub(crate) fn prometheus(out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn fallback_tcp_reset_counts_the_failing_endpoint_once() {
+        use std::time::Duration;
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counts = Endings::new();
+        for client_first in [true, false] {
+            let client = TcpStream::connect(addr).await.unwrap();
+            let downstream = listener.accept().await.unwrap().0;
+            let upstream = TcpStream::connect(addr).await.unwrap();
+            let target = listener.accept().await.unwrap().0;
+            let (resetter, _open) = if client_first {
+                (client, target)
+            } else {
+                (target, client)
+            };
+            socket2::SockRef::from(&resetter)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(resetter);
+            let result =
+                crate::transfer_sized(downstream, Box::new(upstream), Duration::from_secs(2), 4096)
+                    .await;
+            assert_eq!(
+                result.as_ref().unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            counts.record(Stage::Fallback, &result);
+        }
+        let fields = log_fields(&counts);
+        assert!(fields.contains(" fallback_client_reset=1"), "{fields}");
+        assert!(fields.contains(" fallback_upstream_reset=1"), "{fields}");
+        assert!(
+            fields.ends_with("normal=0 idle=0 interrupted=2 denied=0 failed=0"),
+            "{fields}"
+        );
+    }
+
+    #[test]
+    fn transport_specific_reasons_survive_relay_tagging() {
+        for expected in [Reason::TlsAlert, Reason::H2Reset, Reason::QuicReset] {
+            let e = tagged(expected, io::ErrorKind::ConnectionReset.into());
+            assert_eq!(reason(Stage::Vision, &Err(client(e))), expected);
+            assert_eq!(expected.class(), Class::Interrupted);
+        }
+        for stage in [
+            Stage::Vision,
+            Stage::Relay,
+            Stage::Udp,
+            Stage::Xudp,
+            Stage::PacketAddr,
+            Stage::Fallback,
+        ] {
+            let reset = || io::ErrorKind::ConnectionReset.into();
+            assert_eq!(reason(stage, &Err(reset())), Reason::Reset);
+            assert_eq!(reason(stage, &Err(client(reset()))), Reason::ClientReset);
+            assert_eq!(
+                reason(stage, &Err(upstream(reset()))),
+                Reason::UpstreamReset
+            );
+            assert_eq!(
+                reason(stage, &Err(client(crate::stats::idle_expiry()))),
+                Reason::Idle
+            );
+        }
+    }
+
     #[test]
     fn normal_idle_and_transport_errors_are_disjoint() {
         use io::ErrorKind as K;
@@ -379,3 +583,6 @@ mod tests {
         assert!(!log_fields(&counts).contains("private"));
     }
 }
+
+#[cfg(test)]
+mod quic_tests;

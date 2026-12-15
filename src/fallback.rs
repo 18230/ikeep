@@ -277,7 +277,9 @@ pub(crate) async fn connect_upstream_with_pp(
                 _ => Vec::new(),
             };
             if !hdr.is_empty() {
-                timeout(connect_timeout, upstream.write_all(&hdr)).await??;
+                timeout(connect_timeout, upstream.write_all(&hdr))
+                    .await?
+                    .map_err(crate::endings::upstream)?;
             }
         }
     }

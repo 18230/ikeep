@@ -308,27 +308,31 @@ async fn relay_format<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let socket = tokio::select! {
             got = tls.read(&mut chunk) => {
-                let n = got?;
+                let n = got.map_err(crate::endings::client)?;
                 if n == 0 {
                     return if input.is_empty() { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) };
                 }
                 input.extend_from_slice(&chunk[..n]);
                 continue;
             }
-            socket = readable(&v4) => socket?,
-            socket = readable(&v6) => socket?,
+            socket = readable(&v4) => socket.map_err(crate::endings::upstream)?,
+            socket = readable(&v6) => socket.map_err(crate::endings::upstream)?,
             _ = sleep_until(deadline) => return Err(crate::stats::idle_expiry()),
         };
         let (n, src) = match socket.try_recv_from(&mut response) {
             Ok(packet) => packet,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(crate::endings::upstream(e)),
         };
         if n <= MAX_DATAGRAM && peers.accepts(src) {
             account.download(n);
             encode(&mut encoded, src, &response[..n], &format);
-            timeout(idle, tls.write_all(&encoded)).await??;
-            timeout(idle, tls.flush()).await??;
+            timeout(idle, tls.write_all(&encoded))
+                .await?
+                .map_err(crate::endings::client)?;
+            timeout(idle, tls.flush())
+                .await?
+                .map_err(crate::endings::client)?;
             deadline = Instant::now() + idle;
         }
     }

@@ -455,7 +455,9 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 Ok(())
             }
         };
-        tokio::try_join!(driver, writer).map(|_| ())
+        tokio::try_join!(driver, writer)
+            .map(|_| ())
+            .map_err(crate::endings::client)
     };
     tokio::select! {
         r=io=>r,
@@ -681,22 +683,31 @@ async fn stream_worker(
     let fin_sent = AtomicBool::new(false);
     let a = async {
         if !early.is_empty() {
-            write.write_all(&early).await?;
+            write
+                .write_all(&early)
+                .await
+                .map_err(crate::endings::upstream)?;
             clock.touch();
         }
         while let Some(data) = input.recv().await {
-            write.write_all(&data).await?;
+            write
+                .write_all(&data)
+                .await
+                .map_err(crate::endings::upstream)?;
             if !data.is_empty() {
                 clock.touch();
             }
         }
-        write.shutdown().await
+        write.shutdown().await.map_err(crate::endings::upstream)
     };
     let b = async {
         let mut data =
             vec![0u8; crate::tuning::buffer(shared.conf.relay_buffer_bytes).min(u16::MAX as usize)];
         loop {
-            let n = read.read(&mut data).await?;
+            let n = read
+                .read(&mut data)
+                .await
+                .map_err(crate::endings::upstream)?;
             if n == 0 {
                 if !fin_sent.swap(true, Relaxed) {
                     let _ = output(&tx, Frame::empty(FIN, id)).await;

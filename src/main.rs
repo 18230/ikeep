@@ -167,6 +167,7 @@ impl CopyHalf {
     fn poll_step<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
+        source: endings::Side,
         reader: &mut R,
         writer: &mut W,
         now: Instant,
@@ -175,7 +176,7 @@ impl CopyHalf {
             if self.pos < self.cap {
                 match Pin::new(&mut *writer).poll_write(cx, &self.buf[self.pos..self.cap]) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(source.opposite().tag(e))),
                     Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
                     }
@@ -197,13 +198,15 @@ impl CopyHalf {
                     if self.need_flush {
                         match Pin::new(&mut *writer).poll_flush(cx) {
                             Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Err(e)) => {
+                                return Poll::Ready(Err(source.opposite().tag(e)))
+                            }
                             Poll::Ready(Ok(())) => self.need_flush = false,
                         }
                     }
                     match Pin::new(&mut *writer).poll_shutdown(cx) {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(source.opposite().tag(e))),
                         Poll::Ready(Ok(())) => self.write_done = true,
                     }
                 }
@@ -227,13 +230,15 @@ impl CopyHalf {
                         self.last_active = now;
                     }
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(source.tag(e))),
                 Poll::Pending => {
                     self.park_base();
                     if self.need_flush {
                         match Pin::new(&mut *writer).poll_flush(cx) {
                             Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Err(e)) => {
+                                return Poll::Ready(Err(source.opposite().tag(e)))
+                            }
                             Poll::Ready(Ok(())) => self.need_flush = false,
                         }
                     }
@@ -269,7 +274,7 @@ async fn copy_adaptive_step<S: AsyncRead + AsyncWrite + Unpin>(
         let a_res = if up.write_done {
             Poll::Ready(Ok(()))
         } else {
-            up.poll_step(cx, &mut ar, &mut bw, now)
+            up.poll_step(cx, endings::Side::Client, &mut ar, &mut bw, now)
         };
         if let Poll::Ready(Err(e)) = a_res {
             return Poll::Ready(Err(e));
@@ -277,7 +282,7 @@ async fn copy_adaptive_step<S: AsyncRead + AsyncWrite + Unpin>(
         let b_res = if down.write_done {
             Poll::Ready(Ok(()))
         } else {
-            down.poll_step(cx, &mut br, &mut aw, now)
+            down.poll_step(cx, endings::Side::Upstream, &mut br, &mut aw, now)
         };
         if let Poll::Ready(Err(e)) = b_res {
             return Poll::Ready(Err(e));
@@ -528,7 +533,7 @@ mod tests {
         tx.write_all(b"abcdef").await.unwrap();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(half
-            .poll_step(&mut cx, &mut rx, &mut writer, now)
+            .poll_step(&mut cx, endings::Side::Client, &mut rx, &mut writer, now)
             .is_pending());
         assert_eq!(&half.buf[half.pos..half.cap], b"def");
         half.park_base();
@@ -539,7 +544,7 @@ mod tests {
         let mut data = [0; 6];
         reader.read_exact(&mut data[..3]).await.unwrap();
         assert!(half
-            .poll_step(&mut cx, &mut rx, &mut writer, now)
+            .poll_step(&mut cx, endings::Side::Client, &mut rx, &mut writer, now)
             .is_pending());
         reader.read_exact(&mut data[3..]).await.unwrap();
         assert_eq!(&data, b"abcdef");
@@ -563,9 +568,11 @@ mod tests {
         half.bytes_moved = 3 * 1024 * 1024;
         let mut reader = tokio::io::empty();
         let mut writer = tokio::io::sink();
-        std::future::poll_fn(|cx| half.poll_step(cx, &mut reader, &mut writer, now))
-            .await
-            .unwrap();
+        std::future::poll_fn(|cx| {
+            half.poll_step(cx, endings::Side::Client, &mut reader, &mut writer, now)
+        })
+        .await
+        .unwrap();
         assert!(half.write_done);
         assert_eq!(half.buf.capacity(), 0);
         assert!(half.extra_permit.is_none());
@@ -610,7 +617,9 @@ mod tests {
         let idle_now = now + SHRINK_IDLE_DURATION + Duration::from_secs(1);
         let _ = timeout(
             Duration::from_millis(20),
-            std::future::poll_fn(|cx| h.poll_step(cx, &mut rx, &mut w, idle_now)),
+            std::future::poll_fn(|cx| {
+                h.poll_step(cx, endings::Side::Client, &mut rx, &mut w, idle_now)
+            }),
         )
         .await;
         assert!(!h.read_done);

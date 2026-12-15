@@ -74,6 +74,7 @@ mod linux {
 
     pub async fn one_way_with_pipe(
         pipe: Pipe,
+        source: crate::endings::Side,
         src: &TcpStream,
         dst: &TcpStream,
         mut on_bytes: impl FnMut(usize) -> io::Result<()>,
@@ -87,7 +88,7 @@ mod linux {
 
         loop {
             while !eof && pending < CHUNK {
-                src.readable().await?;
+                src.readable().await.map_err(|e| source.tag(e))?;
                 match src.try_io(Interest::READABLE, || splice_once(src_fd, pipe_w, CHUNK)) {
                     Ok(0) => {
                         eof = true;
@@ -101,19 +102,19 @@ mod linux {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(source.tag(e)),
                 }
             }
 
             while pending > 0 {
-                dst.writable().await?;
+                dst.writable().await.map_err(|e| source.opposite().tag(e))?;
                 match dst.try_io(Interest::WRITABLE, || splice_once(pipe_r, dst_fd, pending)) {
                     Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
                     Ok(n) => {
                         pending -= n;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(source.opposite().tag(e)),
                 }
             }
 
@@ -142,7 +143,7 @@ mod linux {
             last.fetch_max(start.elapsed().as_millis() as u64, Relaxed);
         };
         let a_to_b = async {
-            one_way_with_pipe(p1, a, b, |n| {
+            one_way_with_pipe(p1, crate::endings::Side::Client, a, b, |n| {
                 touch();
                 traffic.check()?;
                 traffic.record(true, n);
@@ -153,7 +154,7 @@ mod linux {
             Ok::<_, io::Error>(())
         };
         let b_to_a = async {
-            one_way_with_pipe(p2, b, a, |n| {
+            one_way_with_pipe(p2, crate::endings::Side::Upstream, b, a, |n| {
                 touch();
                 traffic.check()?;
                 traffic.record(false, n);

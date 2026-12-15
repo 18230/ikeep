@@ -181,30 +181,31 @@ fn decode_grpc_chunk(
     Ok(())
 }
 
+fn stream_reset(result: Result<Reason, ::h2::Error>) -> io::Error {
+    match result {
+        Ok(reason) => crate::endings::tagged(
+            crate::endings::Reason::H2Reset,
+            io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                format!("H2 stream reset: {reason:?}"),
+            ),
+        ),
+        Err(e) => io::Error::other(e),
+    }
+}
+
 impl GrpcStream {
     // Keep at most one encoded chunk while waiting for peer credit. Even a
     // one-byte peer window must make progress through the gRPC prefix.
     fn drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.pending.is_empty() {
             if let Poll::Ready(res) = self.tx.poll_reset(cx) {
-                return match res {
-                    Ok(reason) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        format!("H2 stream reset: {reason:?}"),
-                    ))),
-                    Err(e) => Poll::Ready(Err(io::Error::other(e))),
-                };
+                return Poll::Ready(Err(stream_reset(res)));
             }
             self.tx.reserve_capacity(self.pending.len());
             while self.tx.capacity() == 0 {
                 if let Poll::Ready(res) = self.tx.poll_reset(cx) {
-                    return match res {
-                        Ok(reason) => Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::ConnectionReset,
-                            format!("H2 stream reset: {reason:?}"),
-                        ))),
-                        Err(e) => Poll::Ready(Err(io::Error::other(e))),
-                    };
+                    return Poll::Ready(Err(stream_reset(res)));
                 }
                 ready!(self.tx.poll_capacity(cx))
                     .ok_or(io::ErrorKind::BrokenPipe)?
