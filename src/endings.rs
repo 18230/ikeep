@@ -16,7 +16,7 @@ labels!(Stage {
     Auth => "auth", Quic => "quic", Session => "session", Command => "command",
     Setup => "setup", Hello => "hello", Tls => "tls", Fallback => "fallback",
     Transport => "transport", Request => "vless", Dial => "dial", Reply => "reply",
-    Relay => "relay", Vision => "vision", Udp => "udp", Mux => "mux",
+    Relay => "relay", Vision => "vision", Udp => "udp", Xudp => "xudp", PacketAddr => "packetaddr", Mux => "mux",
 });
 labels!(Reason {
     Complete => "complete", Idle => "idle", Timeout => "timeout",

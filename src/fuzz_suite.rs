@@ -87,6 +87,7 @@ async fn fuzz_all_protocol_parsers_no_panic() {
     for _ in 0..2500 {
         let b1 = rng.fuzz_bytes(&[&tls_seed, b"\x17\x03\x03\x00\x20"], 512);
         reality::fuzz_vless(&b1).await;
+        crate::xudp::fuzz_frames(&b1).await;
         reality_tls13::fuzz_probe(&b1);
 
         let b2 = rng.fuzz_bytes(&[&vmess_seed, &trojan_seed], 512);

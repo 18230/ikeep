@@ -5,6 +5,7 @@ use crate::{
     fallback::Prefixed,
     inbound::{valid_host, Target},
     outbound::connect_for,
+    xudp::Encoding,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::{
@@ -121,6 +122,7 @@ struct LiveFlight {
 }
 
 pub struct Server {
+    associations: crate::xudp::Associations,
     tag: String,
     names: Vec<String>,
     uid: crate::users::List<Zeroizing<[u8; 16]>>,
@@ -254,6 +256,7 @@ impl Server {
         ring::signature::Ed25519KeyPair::from_pkcs8(&signing)
             .map_err(|_| bad("REALITY Ed25519 signing key unavailable"))?;
         Ok(Self {
+            associations: Default::default(),
             tag: conf.tag.clone().unwrap_or_else(|| "reality".to_owned()),
             names,
             uid,
@@ -970,15 +973,39 @@ impl Server {
         if request.flow == Flow::Vision {
             let dial = Duration::from_secs(conf.connect_timeout_seconds);
             let idle = Duration::from_secs(conf.idle_timeout_seconds);
+            let target = match &request.destination {
+                Destination::Tcp(t) => t,
+                Destination::Udp(_) => return Err(bad("invalid Vision UDP request")),
+                Destination::Packets(encoding) => {
+                    *stage = Stage::Reply;
+                    packet_reply(&mut stream, dial).await?;
+                    *stage = encoding.stage();
+                    // Reuse Vision framing, with payload accounting only at the datagram layer.
+                    let size = crate::tuning::buffer(0).min(16384);
+                    let _budget = crate::tuning::reserve(size * 2)
+                        .ok_or_else(|| io::Error::other("Vision packet budget exhausted"))?;
+                    let (framed, packets) = tokio::io::duplex(size);
+                    let framing = relay_vision(stream, Box::new(framed), &request.user_uuid, idle);
+                    let relay = self.associations.relay(
+                        packets,
+                        *encoding,
+                        conf,
+                        rules,
+                        &request.lease.0,
+                        &self.tag,
+                    );
+                    return tokio::select! { r=Box::pin(framing)=>r, r=Box::pin(relay)=>r };
+                }
+            };
             let ctx = RouteContext {
-                port: request.target.port,
+                port: target.port,
                 network: Some(NetKind::Tcp),
                 inbound: Some(&self.tag),
                 user: Some(request.lease.0.name()),
                 protocol: None,
             };
             *stage = Stage::Dial;
-            let out = timeout(dial, connect_for(&request.target, conf, rules, &ctx))
+            let out = timeout(dial, connect_for(target, conf, rules, &ctx))
                 .await?
                 .map_err(crate::outbound::dial_error)?;
             *stage = Stage::Reply;
@@ -1023,29 +1050,47 @@ impl Server {
     ) -> io::Result<()> {
         let dial = Duration::from_secs(conf.connect_timeout_seconds);
         let idle = Duration::from_secs(conf.idle_timeout_seconds);
-        if request.udp {
-            let ctx = RouteContext {
-                port: request.target.port,
-                network: Some(NetKind::Udp),
-                inbound: Some(&self.tag),
-                user: Some(request.lease.0.name()),
-                protocol: None,
-            };
-            *stage = Stage::Dial;
-            let udp = timeout(
-                dial,
-                crate::vmess::connect_udp_ctx(&request.target, conf, rules, &ctx),
-            )
-            .await??;
-            *stage = Stage::Reply;
-            timeout(dial, async {
-                stream.write_all(&[0, 0]).await?;
-                stream.flush().await
-            })
-            .await??;
-            *stage = Stage::Udp;
-            relay_udp(stream, udp, &request.lease.0, idle).await
-        } else if crate::mux::is_mux_target(&request.target.host) {
+        let target = match &request.destination {
+            Destination::Packets(encoding) => {
+                *stage = Stage::Reply;
+                packet_reply(&mut stream, dial).await?;
+                *stage = encoding.stage();
+                return Box::pin(self.associations.relay(
+                    stream,
+                    *encoding,
+                    conf,
+                    rules,
+                    &request.lease.0,
+                    &self.tag,
+                ))
+                .await;
+            }
+            Destination::Udp(target) => {
+                let ctx = RouteContext {
+                    port: target.port,
+                    network: Some(NetKind::Udp),
+                    inbound: Some(&self.tag),
+                    user: Some(request.lease.0.name()),
+                    protocol: None,
+                };
+                *stage = Stage::Dial;
+                let udp = timeout(
+                    dial,
+                    crate::vmess::connect_udp_ctx(target, conf, rules, &ctx),
+                )
+                .await??;
+                *stage = Stage::Reply;
+                timeout(dial, async {
+                    stream.write_all(&[0, 0]).await?;
+                    stream.flush().await
+                })
+                .await??;
+                *stage = Stage::Udp;
+                return relay_udp(stream, udp, &request.lease.0, idle).await;
+            }
+            Destination::Tcp(target) => target,
+        };
+        if crate::mux::is_mux_target(&target.host) {
             *stage = Stage::Reply;
             timeout(dial, async {
                 stream.write_all(&[0, 0]).await?;
@@ -1064,14 +1109,14 @@ impl Server {
             .await
         } else {
             let ctx = RouteContext {
-                port: request.target.port,
+                port: target.port,
                 network: Some(NetKind::Tcp),
                 inbound: Some(&self.tag),
                 user: Some(request.lease.0.name()),
                 protocol: None,
             };
             *stage = Stage::Dial;
-            let out = timeout(dial, connect_for(&request.target, conf, rules, &ctx))
+            let out = timeout(dial, connect_for(target, conf, rules, &ctx))
                 .await?
                 .map_err(crate::outbound::dial_error)?;
             *stage = Stage::Reply;
@@ -1085,6 +1130,13 @@ impl Server {
             crate::transfer_sized(stream, metered, idle, conf.relay_buffer_bytes).await
         }
     }
+}
+async fn packet_reply(s: &mut (impl AsyncWrite + Unpin), dial: Duration) -> io::Result<()> {
+    timeout(dial, async {
+        s.write_all(&[0, 0]).await?;
+        s.flush().await
+    })
+    .await?
 }
 async fn hello_bytes(socket: &mut TcpStream, wire: &mut Vec<u8>) -> io::Result<Vec<u8>> {
     let mut raw = Vec::new();
@@ -1369,9 +1421,13 @@ enum Flow {
     None,
     Vision,
 }
+enum Destination {
+    Tcp(Target),
+    Udp(Target),
+    Packets(Encoding),
+}
 struct VlessRequest {
-    target: Target,
-    udp: bool,
+    destination: Destination,
     flow: Flow,
     user_uuid: [u8; 16],
     lease: crate::users::Lease,
@@ -1437,11 +1493,17 @@ async fn vless_request<R: AsyncRead + Unpin>(
     let udp = match r.read_u8().await? {
         1 => false,
         2 => true,
+        // Command 3 has no VLESS address. The first Mux.Cool frame follows immediately.
+        3 => {
+            return Ok(VlessRequest {
+                destination: Destination::Packets(Encoding::Xudp),
+                flow,
+                user_uuid,
+                lease,
+            })
+        }
         _ => return Err(bad("unsupported VLESS command")),
     };
-    if udp && flow == Flow::Vision {
-        return Err(bad("VLESS vision flow requires TCP"));
-    }
     let port = r.read_u16().await?;
     if port == 0 {
         return Err(bad("invalid VLESS target port"));
@@ -1461,9 +1523,17 @@ async fn vless_request<R: AsyncRead + Unpin>(
         3 => std::net::Ipv6Addr::from(r.read_u128().await?).to_string(),
         _ => return Err(bad("unsupported VLESS address type")),
     };
+    let destination = if !udp {
+        Destination::Tcp(Target { host, port })
+    } else if host.eq_ignore_ascii_case("sp.packet-addr.v2fly.arpa") {
+        Destination::Packets(Encoding::PacketAddr)
+    } else if flow == Flow::Vision {
+        return Err(bad("VLESS vision flow requires TCP or packet encoding"));
+    } else {
+        Destination::Udp(Target { host, port })
+    };
     Ok(VlessRequest {
-        target: Target { host, port },
-        udp,
+        destination,
         flow,
         user_uuid,
         lease,
@@ -1808,10 +1878,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            (req.target.host.as_str(), req.target.port, req.udp),
-            ("::1", 80, false)
-        );
+        assert!(matches!(req.destination, Destination::Tcp(ref t) if t.host=="::1" && t.port==80));
         assert!(req.flow == Flow::None);
 
         // Vision addon protobuf: field 1 (0x0a), len 16 (0x10), "xtls-rprx-vision"
@@ -1828,9 +1895,8 @@ mod tests {
         .await
         .unwrap();
         assert!(vreq.flow == Flow::Vision);
-        assert_eq!(
-            (vreq.target.host.as_str(), vreq.target.port),
-            ("127.0.0.1", 80)
+        assert!(
+            matches!(vreq.destination, Destination::Tcp(ref t) if t.host=="127.0.0.1" && t.port==80)
         );
     }
     #[test]

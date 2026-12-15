@@ -33,6 +33,7 @@ mod users;
 mod vmess;
 mod wg;
 mod ws;
+mod xudp;
 
 #[cfg(test)]
 mod fuzz_suite;

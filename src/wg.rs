@@ -1349,26 +1349,30 @@ impl WgUdpSocket {
     }
 
     pub async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        std::future::poll_fn(|cx| {
-            let Ok(mut st) = self.rt.inner.lock() else {
-                return Poll::Ready(Err(io::Error::other("wg lock poisoned")));
-            };
-            let sock = st.sockets.get_mut::<udp::Socket>(self.handle);
-            if sock.can_recv() {
-                if let Ok((data, meta)) = sock.recv() {
-                    let take = data.len().min(out.len());
-                    out[..take].copy_from_slice(&data[..take]);
-                    let ip = match meta.endpoint.addr {
-                        IpAddress::Ipv4(v4) => IpAddr::V4(v4),
-                        IpAddress::Ipv6(v6) => IpAddr::V6(v6),
-                    };
-                    return Poll::Ready(Ok((take, SocketAddr::new(ip, meta.endpoint.port))));
-                }
+        std::future::poll_fn(|cx| self.poll_recv_from(cx, out)).await
+    }
+    pub(crate) fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        let Ok(mut st) = self.rt.inner.lock() else {
+            return Poll::Ready(Err(io::Error::other("wg lock poisoned")));
+        };
+        let sock = st.sockets.get_mut::<udp::Socket>(self.handle);
+        if sock.can_recv() {
+            if let Ok((data, meta)) = sock.recv() {
+                let take = data.len().min(out.len());
+                out[..take].copy_from_slice(&data[..take]);
+                let ip = match meta.endpoint.addr {
+                    IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+                    IpAddress::Ipv6(v6) => IpAddr::V6(v6),
+                };
+                return Poll::Ready(Ok((take, SocketAddr::new(ip, meta.endpoint.port))));
             }
-            sock.register_recv_waker(cx.waker());
-            Poll::Pending
-        })
-        .await
+        }
+        sock.register_recv_waker(cx.waker());
+        Poll::Pending
     }
 }
 

@@ -441,6 +441,7 @@ mod tests {
     #[test]
     fn udp_buf_pool_accounts_permit_and_reuses_buffer() {
         let _guard = TEST_MEM_LOCK.blocking_lock();
+        trim_udp_pool(0);
         let (_, _, avail_before, _, _) = budget_detail();
         let buf = acquire_udp_buf().expect("udp buf");
         assert_eq!(buf.len(), UDP_BUF_SIZE);

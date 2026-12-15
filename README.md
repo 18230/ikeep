@@ -7,7 +7,7 @@ For client half-close compatibility patches, see [compat/README.md](compat/READM
 ## Features
 
 - **Inbounds (TCP + UDP)**
-  - **VLESS REALITY**: X25519 auth, multiple Short IDs/SNIs, XTLS Vision, live TLS record mirroring, fallback support, and optional `PROXY Protocol v1/v2`.
+  - **VLESS REALITY**: X25519 auth, multiple Short IDs/SNIs, XTLS Vision, native UDP, XUDP and PacketAddr, live TLS record mirroring, fallback support, and optional `PROXY Protocol v1/v2`.
   - **Trojan**: Standard TLS, multi-user, TCP/UDP, WebSocket, gRPC, XHTTP (`stream-one`), HTTPUpgrade, fallback, and PROXY Protocol v1/v2.
   - **Hysteria2**: QUIC / HTTP/3, Salamander obfuscation, Brutal congestion control, and 3-mode masquerade (`status/body`, `file`, `http(s)://` proxy).
   - **TUIC v5**: Native Datagram and QUIC Stream UDP modes, custom ALPN, Brutal / BBR / Cubic congestion control.
@@ -25,7 +25,7 @@ For client half-close compatibility patches, see [compat/README.md](compat/READM
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked            # 106 unit tests
+cargo test --locked
 cargo build --locked --release --bin ikeep --example quic_probe
 ./target/qa/cross              # Linux x86_64 musl static build
 ```
@@ -40,6 +40,14 @@ ikeep /etc/ikeep/config.yaml
 - Send `SIGHUP` to hot-reload configuration without dropping active listeners on failure.
 - Send `SIGUSR1` to print user/protocol counters.
 - [Termination counters for all seven protocols](docs/protocol-endings.md) separate completed connections, idle expiry, interruptions, denials and failures.
+
+## REALITY UDP compatibility
+
+The VLESS inbound detects the packet format automatically. Mihomo clients can keep their default XUDP setting or select `packet-encoding: packetaddr`. Both work with Vision on a direct TCP transport. Native VLESS UDP uses a fixed destination without Vision.
+
+- XUDP supports Mux.Cool UDP sessions, per-packet targets, and optional 8-byte global IDs. A detached socket can be reused for the same account, listener and destination for up to 60 seconds, subject to the configured idle timeout and a 128-socket cache limit. This handler only accepts UDP sessions within Mux.Cool.
+- PacketAddr supports IPv4 and IPv6 addresses. Both encodings use the configured UDP routing policy. The server limits each connection to 64 multiplexed sessions and 64 cached destinations, evicting the least recently active destination when needed.
+- Run `python3 tests/reality_packets.py --mihomo /path/to/mihomo --xray /path/to/xray` after building the release binary. This test uses loopback addresses and temporary credentials.
 
 ## Example Config
 

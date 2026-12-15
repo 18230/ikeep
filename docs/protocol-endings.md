@@ -29,6 +29,10 @@ REALITY、Trojan、VMess、SS2022 和 AnyTLS 进入 sing-mux 后，使用独立�
 
 已启动的受监测任务被取消会记为 interrupted / cancelled。例如客户端收到回包后直接退出，AnyTLS 外层可正常结束，仍在等待半关闭的子流可能被取消。父会话结束时尚未解除的 UDP 关联也可能被取消。尚未进入处理器的容量拒绝、未调度的任务、强制结束进程以及底层已吞掉的错误无法保证有结束记录。REALITY 外层和传输回调沿用原先的返回结果计数。底层只返回 unavailable 时，无法区分 DNS 和具体拨号原因。
 
+### REALITY 的 UDP 统计
+
+原生固定目标 UDP 使用 `stage="udp"`。XUDP 和 PacketAddr 分别使用 `stage="xudp"` 与 `stage="packetaddr"`。例如 `xudp_complete=1` 表示一条承载 XUDP 的连接或传输流正常结束。内部数据包和 Mux.Cool 会话不重复累计。被规则拒绝或无法建立路由的包计入 `udp_route_failed`，其余目标仍可继续转发。
+
 ## Prometheus
 
 若已配置 Prometheus，可从原有 /metrics 获取 ikeep_protocol_endings_total。以下查询按协议、作用域、阶段和原因计算五分钟故障增量。非零序列首次出现后需要足够采样点。
