@@ -327,10 +327,38 @@ impl Tcp {
     async fn serve(&self, s: TcpStream, c: Arc<Config>, r: Arc<Vec<Rule>>) -> io::Result<()> {
         match self {
             Self::Mixed => Box::pin(crate::serve(s, &c, &r, &Direct)).await,
-            Self::Trojan(t) => Box::pin(t.serve(s, c, r)).await,
-            Self::Ss(t) => Box::pin(t.serve(s, c, r)).await,
-            Self::Any(t) => Box::pin(t.serve(s, c, r)).await,
-            Self::Vm(t) => Box::pin(t.serve(s, c, r)).await,
+            Self::Trojan(t) => {
+                Box::pin(
+                    stats::TROJAN
+                        .connection
+                        .observe(crate::endings::Stage::Setup, t.serve(s, c, r)),
+                )
+                .await
+            }
+            Self::Ss(t) => {
+                Box::pin(
+                    stats::SS
+                        .connection
+                        .observe(crate::endings::Stage::Setup, t.serve(s, c, r)),
+                )
+                .await
+            }
+            Self::Any(t) => {
+                Box::pin(
+                    stats::ANY
+                        .connection
+                        .observe(crate::endings::Stage::Setup, t.serve(s, c, r)),
+                )
+                .await
+            }
+            Self::Vm(t) => {
+                Box::pin(
+                    stats::VM
+                        .connection
+                        .observe(crate::endings::Stage::Setup, t.serve(s, c, r)),
+                )
+                .await
+            }
             Self::Reality(t) => Box::pin(t.serve(s, c, r))
                 .await
                 .inspect_err(|e| reality::trace(e)),
@@ -362,7 +390,10 @@ impl Tcp {
                 PRE_AUTH.scope(Arc::new(Mutex::new(Some(pre_auth))), async move {
                     let _task = stats::CounterGuard::enter(&stats::ACTIVE_TASKS);
                     let _permit = permit;
-                    if server.serve(s, c, r).await.is_err() {
+                    if let Err(error) = server.serve(s, c, r).await {
+                        if stats::is_idle(&error) {
+                            return;
+                        }
                         if let Some(m) = metrics {
                             stats::inc(&m.errors)
                         }

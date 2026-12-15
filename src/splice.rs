@@ -178,7 +178,7 @@ mod linux {
             biased;
             _=traffic.cancelled()=>Err(io::ErrorKind::ConnectionAborted.into()),
             r = async { tokio::try_join!(a_to_b, b_to_a) } => r.map(|_| true),
-            _ = expiry => Err(io::ErrorKind::TimedOut.into()),
+            _ = expiry => Err(crate::stats::idle_expiry()),
         }
     }
 }

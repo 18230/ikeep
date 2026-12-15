@@ -7,6 +7,10 @@ pub const UDP_SESSION_QUEUE: usize = 128;
 
 #[derive(Default)]
 pub struct Stats {
+    pub(crate) connection: crate::endings::Endings,
+    pub(crate) stream: crate::endings::Endings,
+    pub(crate) mux_stream: crate::endings::Endings,
+    pub(crate) udp_session: crate::endings::Endings,
     pub errors: AtomicU64,
     pub capacity: AtomicU64,
     pub route: AtomicU64,
@@ -14,6 +18,22 @@ pub struct Stats {
     pub boundary: AtomicU64,
     full: AtomicU64,
     closed: AtomicU64,
+}
+
+// Only explicit application idle timers carry this marker. OS timeouts remain errors.
+#[derive(Debug)]
+struct IdleExpiry;
+impl std::fmt::Display for IdleExpiry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("relay idle timeout")
+    }
+}
+impl std::error::Error for IdleExpiry {}
+pub(crate) fn idle_expiry() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, IdleExpiry)
+}
+pub(crate) fn is_idle(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<IdleExpiry>())
 }
 
 pub fn inc(n: &AtomicU64) {
@@ -169,7 +189,7 @@ pub struct StatsSnapshot {
     pub closed: u64,
 }
 
-pub fn snapshot_all() -> Vec<StatsSnapshot> {
+pub(crate) fn protocols() -> [(&'static str, &'static Stats); 7] {
     [
         ("trojan", &TROJAN),
         ("ss2022", &SS),
@@ -179,32 +199,29 @@ pub fn snapshot_all() -> Vec<StatsSnapshot> {
         ("tuic", &TUIC),
         ("reality", &REALITY),
     ]
-    .into_iter()
-    .map(|(protocol, s)| StatsSnapshot {
-        protocol,
-        errors: s.errors.load(Relaxed),
-        capacity: s.capacity.load(Relaxed),
-        route: s.route.load(Relaxed),
-        send: s.send.load(Relaxed),
-        boundary: s.boundary.load(Relaxed),
-        full: s.full.load(Relaxed),
-        closed: s.closed.load(Relaxed),
-    })
-    .collect()
+}
+
+pub fn snapshot_all() -> Vec<StatsSnapshot> {
+    protocols()
+        .into_iter()
+        .map(|(protocol, s)| StatsSnapshot {
+            protocol,
+            errors: s.errors.load(Relaxed),
+            capacity: s.capacity.load(Relaxed),
+            route: s.route.load(Relaxed),
+            send: s.send.load(Relaxed),
+            boundary: s.boundary.load(Relaxed),
+            full: s.full.load(Relaxed),
+            closed: s.closed.load(Relaxed),
+        })
+        .collect()
 }
 
 pub fn report() {
-    for (name, s) in [
-        ("trojan", &TROJAN),
-        ("ss2022", &SS),
-        ("anytls", &ANY),
-        ("vmess", &VM),
-        ("hysteria2", &HY),
-        ("tuic", &TUIC),
-        ("reality", &REALITY),
-    ] {
+    for (name, s) in protocols() {
         s.report(name);
     }
+    crate::endings::report();
 }
 
 #[cfg(test)]

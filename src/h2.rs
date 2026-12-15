@@ -422,7 +422,7 @@ where
         let accepted = tokio::select! {
             v=conn.accept()=>v,
             _=workers.join_next(),if !workers.is_empty()=>continue,
-            _=tokio::time::sleep(wait),if workers.is_empty()=>return Err(io::ErrorKind::TimedOut.into()),
+            _=tokio::time::sleep(wait),if workers.is_empty()=>return Err(if first { io::ErrorKind::TimedOut.into() } else { crate::stats::idle_expiry() }),
         };
         let Some(result) = accepted else { break };
         let (req, mut respond) = match result {

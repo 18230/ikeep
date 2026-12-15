@@ -1,3 +1,4 @@
+use crate::endings::{mark, Stage};
 use crate::{
     config::{Config, NetKind, RouteContext, Rule, TrojanConfig},
     fallback::Prefixed,
@@ -226,6 +227,7 @@ impl Server {
         if let Some(fb) = &self.fallback {
             let mut lead = [0u8; 1];
             if timeout(hs, socket.peek(&mut lead)).await?? == 1 && lead[0] != 22 {
+                mark(Stage::Fallback);
                 return crate::fallback::forward_with(
                     socket,
                     fb,
@@ -237,6 +239,7 @@ impl Server {
                 .await;
             }
         }
+        mark(Stage::Tls);
         let (tls_stream, is_h2_alpn) = timeout(hs, async {
             let tls_stream = self.tls.accept(socket).await?;
             let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
@@ -250,6 +253,7 @@ impl Server {
                     .await
             }
             Some(crate::ws::InboundTransport::Single(ws)) => {
+                mark(Stage::Transport);
                 let s = timeout(hs, crate::ws::accept(base, ws)).await??;
                 self.serve_session(s, peer, local, is_h2_alpn, &conf, &rules)
                     .await
@@ -260,6 +264,7 @@ impl Server {
                 } else {
                     base
                 };
+                mark(Stage::Transport);
                 crate::h2::serve_transport(
                     s,
                     mode.clone(),
@@ -270,7 +275,12 @@ impl Server {
                         let conf = conf.clone();
                         let rules = rules.clone();
                         async move {
-                            me.serve_session(inner, peer, local, is_h2_alpn, &conf, &rules)
+                            crate::stats::TROJAN
+                                .stream
+                                .observe(
+                                    Stage::Auth,
+                                    me.serve_session(inner, peer, local, is_h2_alpn, &conf, &rules),
+                                )
                                 .await
                         }
                     },
@@ -290,6 +300,7 @@ impl Server {
         rules: &Arc<Vec<Rule>>,
     ) -> io::Result<()> {
         let hs = Duration::from_secs(conf.handshake_timeout_seconds);
+        mark(Stage::Auth);
         let fb_target = if is_h2_alpn {
             self.fallback_h2.as_ref().or(self.fallback.as_ref())
         } else {
@@ -302,10 +313,11 @@ impl Server {
                 read_request_capturing(&mut stream, &self.digest, &mut captured),
             )
             .await;
-            match req {
-                Ok(Ok(res)) => res,
-                _ => {
+            match req.map_err(io::Error::from).and_then(|v| v) {
+                Ok(res) => res,
+                Err(e) => {
                     if !captured.is_empty() {
+                        mark(Stage::Fallback);
                         return crate::fallback::forward_with(
                             Prefixed::new(stream, captured),
                             fb,
@@ -316,7 +328,7 @@ impl Server {
                         )
                         .await;
                     }
-                    return Err(io::ErrorKind::PermissionDenied.into());
+                    return Err(e);
                 }
             }
         } else {
@@ -325,12 +337,15 @@ impl Server {
         let mut target = match command {
             Command::Connect(target) => target,
             Command::Associate => {
+                mark(Stage::Udp);
                 return crate::trojan_udp::relay(stream, conf, rules, &lease.0, Some(&self.tag))
-                    .await
+                    .await;
             }
         };
         if crate::mux::is_mux_target(&target.host) {
+            mark(Stage::Mux);
             return crate::mux::serve(
+                &crate::stats::TROJAN.mux_stream,
                 stream,
                 conf.clone(),
                 rules.clone(),
@@ -363,12 +378,14 @@ impl Server {
             user: Some(lease.0.name()),
             protocol: sniffed.protocol,
         };
+        mark(Stage::Dial);
         let connection = timeout(
             Duration::from_secs(conf.connect_timeout_seconds),
             outbound::connect_for(&target, conf, rules, &ctx),
         )
         .await?
-        .map_err(|_| io::Error::other("Trojan target unavailable or denied"))?;
+        .map_err(crate::outbound::dial_error)?;
+        mark(Stage::Relay);
         crate::transfer_sized(
             stream,
             lease.0.meter(connection.stream),

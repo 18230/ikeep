@@ -39,6 +39,7 @@ ikeep /etc/ikeep/config.yaml
 
 - Send `SIGHUP` to hot-reload configuration without dropping active listeners on failure.
 - Send `SIGUSR1` to print user/protocol counters.
+- [Termination counters for all seven protocols](docs/protocol-endings.md) separate completed connections, idle expiry, interruptions, denials and failures.
 
 ## Example Config
 

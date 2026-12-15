@@ -1011,6 +1011,7 @@ fn render_prometheus(state: &ApiState, snap: &ApiSnapshot) -> String {
         stats::TOTAL_DOWNLOAD.load(Relaxed)
     );
     let _ = writeln!(out, "# TYPE ikeep_protocol_events_total counter");
+    crate::endings::prometheus(&mut out);
     for s in stats::snapshot_all() {
         let p = s.protocol;
         let _ = writeln!(

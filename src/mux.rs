@@ -1,5 +1,6 @@
 //! Compatible `sing-mux` server implementation (`h2mux`, `smux`, and `yamux`)
 //! triggered by the pseudo-destination `sp.mux.sing-box.arpa`.
+use crate::endings::{mark, Endings, Stage};
 use crate::{
     config::{Config, NetKind, RouteContext, Rule},
     fallback::Prefixed,
@@ -247,6 +248,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PaddingStream<S> {
 
 /// Serve a `sing-mux` session (`smux`, `yamux`, or `h2mux`) on `stream`.
 pub async fn serve(
+    counters: &'static Endings,
     mut stream: Stream,
     conf: Arc<Config>,
     rules: Arc<Vec<Rule>>,
@@ -268,22 +270,43 @@ pub async fn serve(
                 hs,
                 Duration::from_secs(conf.idle_timeout_seconds),
                 move |sub| {
-                    handle_mux_stream(
-                        sub,
-                        conf.clone(),
-                        rules.clone(),
-                        account.clone(),
-                        inbound.clone(),
+                    counters.observe(
+                        Stage::Command,
+                        handle_mux_stream(
+                            sub,
+                            conf.clone(),
+                            rules.clone(),
+                            account.clone(),
+                            inbound.clone(),
+                        ),
                     )
                 },
             )
             .await
         }
         PROTO_SMUX => {
-            serve_frame_mux(FrameMuxKind::Smux, stream, conf, rules, account, inbound).await
+            serve_frame_mux(
+                counters,
+                FrameMuxKind::Smux,
+                stream,
+                conf,
+                rules,
+                account,
+                inbound,
+            )
+            .await
         }
         PROTO_YAMUX => {
-            serve_frame_mux(FrameMuxKind::Yamux, stream, conf, rules, account, inbound).await
+            serve_frame_mux(
+                counters,
+                FrameMuxKind::Yamux,
+                stream,
+                conf,
+                rules,
+                account,
+                inbound,
+            )
+            .await
         }
         _ => Err(bad("unsupported sing-mux protocol")),
     }
@@ -377,7 +400,32 @@ async fn deliver(
         let _ = wtx.send(end).await;
     }
 }
+// Distinguish clean EOF between frames from a truncated header. Keep one
+// deadline for the entire header, including partial reads.
+async fn read_mux_header(
+    rd: &mut (impl AsyncRead + Unpin),
+    hdr: &mut [u8],
+    idle: Duration,
+    empty: bool,
+) -> io::Result<bool> {
+    let mut received = 0;
+    let result = timeout(idle, async {
+        received = rd.read(hdr).await?;
+        if received == 0 {
+            return Ok(false);
+        }
+        rd.read_exact(&mut hdr[received..]).await?;
+        Ok(true)
+    })
+    .await;
+    match result {
+        Ok(v) => v,
+        Err(_) if empty && received == 0 => Err(crate::stats::idle_expiry()),
+        Err(e) => Err(e.into()),
+    }
+}
 async fn serve_frame_mux(
+    counters: &'static Endings,
     kind: FrameMuxKind,
     stream: Stream,
     conf: Arc<Config>,
@@ -435,11 +483,10 @@ async fn serve_frame_mux(
             match kind {
                 FrameMuxKind::Smux => {
                     let mut hdr = [0u8; 8];
-                    match timeout(idle, rd.read_exact(&mut hdr)).await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
-                        Ok(Err(e)) => break Err(e),
-                        Err(_) => break Err(io::Error::from(io::ErrorKind::TimedOut)),
+                    match read_mux_header(&mut rd, &mut hdr, idle, workers.is_empty()).await {
+                        Ok(true) => {}
+                        Ok(false) => break Ok(()),
+                        Err(e) => break Err(e),
                     }
                     let ver = hdr[0];
                     let cmd = hdr[1];
@@ -459,6 +506,7 @@ async fn serve_frame_mux(
                                 continue;
                             }
                             let opened = open_mux_substream(
+                                counters,
                                 kind,
                                 ver,
                                 sid,
@@ -503,11 +551,10 @@ async fn serve_frame_mux(
                 }
                 FrameMuxKind::Yamux => {
                     let mut hdr = [0u8; 12];
-                    match timeout(idle, rd.read_exact(&mut hdr)).await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
-                        Ok(Err(e)) => break Err(e),
-                        Err(_) => break Err(io::Error::from(io::ErrorKind::TimedOut)),
+                    match read_mux_header(&mut rd, &mut hdr, idle, workers.is_empty()).await {
+                        Ok(true) => {}
+                        Ok(false) => break Ok(()),
+                        Err(e) => break Err(e),
                     }
                     let ver = hdr[0];
                     let ftype = hdr[1];
@@ -534,6 +581,7 @@ async fn serve_frame_mux(
                                 // SYN
                                 let _ = wtx.send(yamux_frame(1, 0x02, sid, &[])).await;
                                 let opened = open_mux_substream(
+                                    counters,
                                     kind,
                                     0,
                                     sid,
@@ -600,6 +648,7 @@ async fn serve_frame_mux(
 
 #[allow(clippy::too_many_arguments)]
 async fn open_mux_substream(
+    counters: &'static Endings,
     kind: FrameMuxKind,
     ver: u8,
     sid: u32,
@@ -632,7 +681,7 @@ async fn open_mux_substream(
     let inb = inbound.to_owned();
 
     let idle = Duration::from_secs(conf.idle_timeout_seconds);
-    let abort = workers.spawn(async move {
+    let abort = workers.spawn(counters.observe(Stage::Command, async move {
         let _base = base;
         let _permit = permit;
         let to_app = async {
@@ -719,7 +768,7 @@ async fn open_mux_substream(
         };
         timeout(idle, from_app).await??;
         app_result
-    });
+    }));
     let input = MuxInput {
         tx: stx,
         remaining: Arc::new(Semaphore::new(1024 * 1024)),
@@ -859,18 +908,25 @@ async fn handle_mux_stream(
             protocol: sniffed.protocol,
         };
         let dial = Duration::from_secs(conf.connect_timeout_seconds);
-        let conn = match timeout(dial, outbound::connect_for(&target, &conf, &rules, &ctx)).await {
-            Ok(Ok(c)) => c,
-            _ => {
+        mark(Stage::Dial);
+        let conn = match timeout(dial, outbound::connect_for(&target, &conf, &rules, &ctx))
+            .await
+            .map_err(io::Error::from)
+            .and_then(|v| v.map_err(outbound::dial_error))
+        {
+            Ok(c) => c,
+            Err(e) => {
                 let mut s = stream;
                 let _ = s
                     .write_all(&encode_stream_error("destination unavailable or denied"))
                     .await;
-                return Err(io::Error::other("mux target unavailable or denied"));
+                return Err(e);
             }
         };
         let mut s = stream;
+        mark(Stage::Reply);
         s.write_all(&[STATUS_SUCCESS]).await?;
+        mark(Stage::Relay);
         crate::transfer_sized(
             s,
             account.meter(conn.stream),
@@ -914,16 +970,22 @@ async fn mux_udp(
             user: Some(account.name()),
             protocol: None,
         };
-        let Ok(Ok(addrs)) = timeout(
+        mark(Stage::Dial);
+        let addrs = match timeout(
             dial,
             outbound::permitted_for(&fixed_target, conf, rules, &ctx),
         )
         .await
-        else {
-            let _ = stream
-                .write_all(&encode_stream_error("udp target unavailable or denied"))
-                .await;
-            return Err(io::Error::other("mux udp target unavailable"));
+        .map_err(io::Error::from)
+        .and_then(|v| v.map_err(outbound::dial_error))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = stream
+                    .write_all(&encode_stream_error("udp target unavailable or denied"))
+                    .await;
+                return Err(e);
+            }
         };
         let Some(first) = addrs.into_iter().next() else {
             let _ = stream
@@ -946,6 +1008,7 @@ async fn mux_udp(
     }
 
     let idle = Duration::from_secs(conf.idle_timeout_seconds);
+    mark(Stage::Udp);
     let mut status_sent = false;
     let mut pkt_buf_v4 = vec![0u8; MAX_DATAGRAM];
     let mut pkt_buf_v6 = vec![0u8; MAX_DATAGRAM];
@@ -985,7 +1048,7 @@ async fn mux_udp(
         tokio::select! {
             got = read_client => {
                 match got {
-                    Err(_) => return Ok(()),
+                    Err(_) => return Err(crate::stats::idle_expiry()),
                     Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Ok(Err(e)) => return Err(e),
                     Ok(Ok((dst_opt, len))) => {
@@ -1094,6 +1157,34 @@ pub(crate) async fn fuzz_decode(data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn header_eof_truncation_and_idle_are_distinct() {
+        let mut header = [0; 8];
+        let idle = Duration::from_millis(10);
+        assert!(!read_mux_header(&mut &[][..], &mut header, idle, true)
+            .await
+            .unwrap());
+        assert_eq!(
+            read_mux_header(&mut &[1][..], &mut header, idle, true)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let (mut tx, mut rx) = tokio::io::duplex(16);
+        assert!(crate::stats::is_idle(
+            &read_mux_header(&mut rx, &mut header, idle, true)
+                .await
+                .unwrap_err()
+        ));
+        tx.write_all(&[1]).await.unwrap();
+        let error = read_mux_header(&mut rx, &mut header, idle, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!crate::stats::is_idle(&error));
+    }
+    static TEST_COUNTS: super::Endings = super::Endings::new();
     use super::*;
     use crate::users::Account;
     use tokio::net::TcpListener;
@@ -1164,6 +1255,7 @@ mod tests {
 
         let (mut client, server) = tokio::io::duplex(65536);
         let srv = tokio::spawn(serve(
+            &TEST_COUNTS,
             Box::new(server),
             conf,
             rules,
@@ -1225,6 +1317,7 @@ mod tests {
 
         let (mut yclient, yserver) = tokio::io::duplex(65536);
         let ysrv = tokio::spawn(serve(
+            &TEST_COUNTS,
             Box::new(yserver),
             conf,
             rules,
@@ -1284,6 +1377,7 @@ mod tests {
 
         let (mut hclient, hserver) = tokio::io::duplex(65536);
         let hsrv = tokio::spawn(serve(
+            &TEST_COUNTS,
             Box::new(hserver),
             conf,
             rules,
@@ -1379,7 +1473,7 @@ mod tests {
             .await
             .unwrap();
         drop(cw);
-        let _ = serve(Box::new(sr), conf, rules, acc, "fuzz".into()).await;
+        let _ = serve(&TEST_COUNTS, Box::new(sr), conf, rules, acc, "fuzz".into()).await;
     }
 
     #[tokio::test]
@@ -1405,6 +1499,7 @@ mod tests {
             let account = Account::test();
             let (mut client, server) = tokio::io::duplex(65536);
             let srv = tokio::spawn(serve(
+                &TEST_COUNTS,
                 Box::new(server),
                 conf,
                 rules,
@@ -1511,6 +1606,7 @@ mod tests {
             let account = Account::test();
             let (mut client, server) = tokio::io::duplex(65536);
             let srv = tokio::spawn(serve(
+                &TEST_COUNTS,
                 Box::new(server),
                 conf,
                 rules,

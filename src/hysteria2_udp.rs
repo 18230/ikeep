@@ -178,6 +178,7 @@ fn emit(
     Ok(())
 }
 struct Session {
+    ending: crate::endings::UdpSession,
     input: mpsc::Sender<Datagram>,
     last: Instant,
 }
@@ -278,14 +279,14 @@ pub async fn run(
                     let Ok(permit)=slots.clone().try_acquire_owned() else{inc(&HY.capacity);continue;};
                     let (input,queue)=mpsc::channel(UDP_SESSION_QUEUE);
                     workers.spawn(actor(id,queue,env.clone(),permit));
-                    sessions.insert(id,Session{input,last:Instant::now()});
+                    sessions.insert(id,Session{ending:crate::endings::UdpSession::new(&HY.udp_session),input,last:Instant::now()});
                 }
                 if let Some(s)=sessions.get_mut(&id){
                     if HY.enqueue(&s.input,p){s.last=Instant::now();}
                 }
             }
             _=tick.tick()=>{
-                sessions.retain(|_,s|s.last.elapsed()<idle&&!s.input.is_closed());
+                sessions.retain(|_,s|s.ending.retain(s.last.elapsed()>=idle,s.input.is_closed()));
                 if sessions.is_empty() && sessions.capacity() > 64 {
                     sessions.shrink_to_fit();
                 }

@@ -248,12 +248,12 @@ async fn relay_format<S: AsyncRead + AsyncWrite + Unpin>(
 
     loop {
         if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(crate::stats::idle_expiry());
         }
         // Pull complete frames before waiting, preserving partial frames across I/O readiness.
         while let Some((target, packet)) = decode(&mut input, &format)? {
             if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
+                return Err(crate::stats::idle_expiry());
             }
             let sniffed = if conf.sniff {
                 crate::sniff::sniff_udp(target.port, &packet)
@@ -317,7 +317,7 @@ async fn relay_format<S: AsyncRead + AsyncWrite + Unpin>(
             }
             socket = readable(&v4) => socket?,
             socket = readable(&v6) => socket?,
-            _ = sleep_until(deadline) => return Err(io::ErrorKind::TimedOut.into()),
+            _ = sleep_until(deadline) => return Err(crate::stats::idle_expiry()),
         };
         let (n, src) = match socket.try_recv_from(&mut response) {
             Ok(packet) => packet,

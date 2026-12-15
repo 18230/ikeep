@@ -1,6 +1,7 @@
 //! SIP022 AES-GCM / ChaCha20-Poly1305 modes, SIP023 EIH multi-user, and UoT v2.
 #[path = "ss2022_udp.rs"]
 pub mod udp;
+use crate::endings::{mark, Stage};
 use crate::{
     config::{Config, NetKind, RouteContext, Rule, Ss2022Config},
     inbound::{read_target, Target},
@@ -360,6 +361,7 @@ impl Server {
         rules: Arc<Vec<Rule>>,
     ) -> io::Result<()> {
         sock.set_nodelay(true)?;
+        mark(Stage::Auth);
         let mut h = timeout(
             Duration::from_secs(conf.handshake_timeout_seconds),
             self.read_handshake(&mut sock),
@@ -379,6 +381,7 @@ impl Server {
             .eq_ignore_ascii_case("sp.v2.udp-over-tcp.arpa");
         let is_mux = crate::mux::is_mux_target(&h.target.host);
         if is_uot || is_mux {
+            mark(if is_mux { Stage::Mux } else { Stage::Udp });
             let (relay_stream, bridge) = tokio::io::duplex(32768);
             let relay_task = relay(
                 sock,
@@ -390,6 +393,7 @@ impl Server {
             );
             if is_mux {
                 let mux_task = crate::mux::serve(
+                    &crate::stats::SS.mux_stream,
                     Box::new(relay_stream),
                     conf.clone(),
                     rules.clone(),
@@ -431,12 +435,14 @@ impl Server {
             user: Some(account.name()),
             protocol: sniffed.protocol,
         };
+        mark(Stage::Dial);
         let upstream = timeout(
             Duration::from_secs(conf.connect_timeout_seconds),
             outbound::connect_for(&h.target, &conf, &rules, &ctx),
         )
         .await?
-        .map_err(|_| io::Error::other("SS2022 destination unavailable or denied"))?;
+        .map_err(crate::outbound::dial_error)?;
+        mark(Stage::Relay);
         relay(
             sock,
             account.meter(upstream.stream),
@@ -559,7 +565,7 @@ async fn relay(
     };
     tokio::select! {
         v=async{tokio::try_join!(send,receive)}=>v.map(|_|()),
-        _=expiry=>Err(io::ErrorKind::TimedOut.into()),
+        _=expiry=>Err(crate::stats::idle_expiry()),
     }
 }
 #[cfg(test)]

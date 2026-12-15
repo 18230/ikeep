@@ -1,6 +1,7 @@
 //! TUIC v5, with certificates and session-bound exporter authentication.
 #[path = "tuic_udp.rs"]
 pub(crate) mod udp;
+use crate::endings::{mark, Stage};
 use crate::{
     config::{Config, NetKind, RouteContext, Rule, TuicConfig},
     inbound::{read_target, Target},
@@ -140,37 +141,52 @@ impl Server {
         loop {
             tokio::select! {
                 incoming=endpoint.accept()=>{
-                    let Some(incoming)=incoming else{break;};
-                    let Ok((permit,pre_auth))=limit.acquire_ip(incoming.remote_address().ip()) else {crate::stats::inc(&crate::stats::TUIC.capacity);incoming.refuse();continue;};
-                    let (conf,rules,credential,channels,assoc,zero_rtt,tag)=(conf.clone(),rules.clone(),self.credential.clone(),channels.clone(),assoc.clone(),self.zero_rtt,tag.clone());
-                    tokio::spawn(crate::runtime::scope_pre_auth(pre_auth, async move{
+                    let Some(incoming) = incoming else {
+                        break;
+                    };
+                    let Ok((permit, pre_auth)) = limit.acquire_ip(incoming.remote_address().ip()) else {
+                        crate::stats::inc(&crate::stats::TUIC.capacity);
+                        incoming.refuse();
+                        continue;
+                    };
+                    let (conf, rules, credential, channels, assoc, zero_rtt, tag) = (
+                        conf.clone(),
+                        rules.clone(),
+                        self.credential.clone(),
+                        channels.clone(),
+                        assoc.clone(),
+                        self.zero_rtt,
+                        tag.clone(),
+                    );
+                    tokio::spawn(crate::runtime::scope_pre_auth(pre_auth, async move {
                         let _task = crate::stats::CounterGuard::enter(&crate::stats::ACTIVE_TASKS);
-                        let _permit=permit;
-                        let hs = Duration::from_secs(conf.handshake_timeout_seconds);
-                        let conn = if zero_rtt {
-                            let Ok(connecting) = incoming.accept() else { return; };
-                            match connecting.into_0rtt() {
-                                Ok((conn, _)) => conn,
-                                Err(connecting) => match timeout(hs, connecting).await {
-                                    Ok(Ok(c)) => c,
-                                    _ => return,
-                                },
-                            }
-                        } else {
-                            match timeout(hs, incoming).await {
-                                Ok(Ok(c)) => c,
-                                _ => return,
-                            }
-                        };
-                        let Some(_quic_lease) = crate::quic_socket::QuicConnLease::try_enter(conn.clone(), None) else {
-                            crate::stats::inc(&crate::stats::TUIC.capacity);
-                            conn.close(0u32.into(), b"memory budget exhausted");
-                            return;
-                        };
-                        let _=handle(conn,&credential,&tag,conf,rules,channels,assoc).await;
+                        let _permit = permit;
+                        let _ = crate::stats::TUIC
+                            .connection
+                            .observe(Stage::Quic, async move {
+                                let hs = Duration::from_secs(conf.handshake_timeout_seconds);
+                                let conn = if zero_rtt {
+                                    let connecting = incoming.accept().map_err(net_error)?;
+                                    match connecting.into_0rtt() {
+                                        Ok((conn, _)) => conn,
+                                        Err(connecting) => timeout(hs, connecting).await?.map_err(net_error)?,
+                                    }
+                                } else {
+                                    timeout(hs, incoming).await?.map_err(net_error)?
+                                };
+                                let Some(_quic_lease) =
+                                    crate::quic_socket::QuicConnLease::try_enter(conn.clone(), None)
+                                else {
+                                    crate::stats::inc(&crate::stats::TUIC.capacity);
+                                    conn.close(0u32.into(), b"memory budget exhausted");
+                                    return Err(io::ErrorKind::PermissionDenied.into());
+                                };
+                                mark(Stage::Auth);
+                                handle(conn, &credential, &tag, conf, rules, channels, assoc).await
+                            })
+                            .await;
                     }));
                 }
-
             }
         }
         Ok(())
@@ -229,10 +245,14 @@ async fn handle(
     assoc: Arc<Semaphore>,
 ) -> io::Result<()> {
     let hs = Duration::from_secs(conf.handshake_timeout_seconds);
-    let Ok(Ok((deferred, lease))) = timeout(hs, authenticate(&conn, keys)).await else {
-        conn.close(1u32.into(), b"authentication required");
-        return Err(io::ErrorKind::PermissionDenied.into());
-    };
+    let (deferred, lease) = timeout(hs, authenticate(&conn, keys))
+        .await
+        .map_err(io::Error::from)
+        .and_then(|v| v)
+        .inspect_err(|_| {
+            conn.close(1u32.into(), b"authentication required");
+        })?;
+    mark(Stage::Session);
     let traffic = udp::run(
         conn.clone(),
         conf.clone(),
@@ -252,14 +272,34 @@ async fn handle(
                     let (mut send,recv)=next.map_err(net_error)?;
                     if let Ok(permit)=channels.clone().try_acquire_owned(){
                         let conf=conf.clone();let rules=rules.clone();let tag=tag.to_owned();
-                        let account=lease.0.clone();streams.spawn(async move{if open(tokio::io::join(recv,send),&conf,&rules,&tag,permit,account).await.is_err(){crate::stats::inc(&crate::stats::TUIC.errors);}});
+                        let account = lease.0.clone();
+                        streams.spawn(async move {
+                            let result = crate::stats::TUIC
+                                .stream
+                                .observe(
+                                    Stage::Command,
+                                    open(
+                                        tokio::io::join(recv, send),
+                                        &conf,
+                                        &rules,
+                                        &tag,
+                                        permit,
+                                        account,
+                                    ),
+                                )
+                                .await;
+                            if result.as_ref().is_err_and(|e| !crate::stats::is_idle(e)) {
+                                crate::stats::inc(&crate::stats::TUIC.errors);
+                            }
+                        });
                     } else {crate::stats::inc(&crate::stats::TUIC.capacity);let _=send.reset(1u32.into());}
                 }
                 _=streams.join_next(), if !streams.is_empty()=>{}
             }
         }
     };
-    tokio::select! {r=traffic=>r,r=tcp=>r}
+    let result = tokio::select! {r=traffic=>r,r=tcp=>r};
+    crate::endings::quic_session(result, &conn)
 }
 async fn destination<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Target>> {
     let atyp = match r.read_u8().await? {
@@ -298,12 +338,14 @@ async fn open<S: AsyncRead + AsyncWrite + Unpin + 'static>(
         user: Some(account.name()),
         protocol: None,
     };
+    mark(Stage::Dial);
     let route = timeout(
         Duration::from_secs(conf.connect_timeout_seconds),
         connect_for(&target, conf, rules, &ctx),
     )
     .await?
-    .map_err(|_| io::Error::other("TUIC destination unavailable or denied"))?;
+    .map_err(crate::outbound::dial_error)?;
+    mark(Stage::Relay);
     crate::transfer_sized(
         stream,
         account.meter(route.stream),

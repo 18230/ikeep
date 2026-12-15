@@ -164,6 +164,7 @@ struct Packet {
     data: Vec<u8>,
 }
 struct Session {
+    ending: crate::endings::UdpSession,
     latest: Instant,
 
     queue: mpsc::Sender<Packet>,
@@ -610,7 +611,7 @@ pub async fn run(
                     let (queue,packets)=mpsc::channel(UDP_SESSION_QUEUE);
                     let (peer,rx)=watch::channel(from);
                     workers.spawn(actor(shared.clone(),key.1,lease,packets,rx));
-                    entry.insert(Session{latest:Instant::now(),queue,peer});
+                    entry.insert(Session{ending:crate::endings::UdpSession::new(&SS.udp_session),latest:Instant::now(),queue,peer});
                 }
                 let Some(session)=sessions.get_mut(&key) else {continue};
                 session.latest=Instant::now();
@@ -618,7 +619,7 @@ pub async fn run(
                 SS.enqueue(&session.queue,p);
             }
             _=cleanup.tick()=>{
-                sessions.retain(|_,s|s.latest.elapsed()<SESSION_TTL);
+                sessions.retain(|_,s|s.ending.retain(s.latest.elapsed()>=SESSION_TTL,s.queue.is_closed()));
                 if sessions.capacity()>256&&sessions.len()*4<sessions.capacity(){
                     sessions.shrink_to_fit();
                 }

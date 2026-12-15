@@ -1,6 +1,7 @@
 //! Hysteria 2 over QUIC and HTTP/3 authentication, with optional Salamander obfuscation and masquerade.
 #[path = "hysteria2_udp.rs"]
 pub(crate) mod udp;
+use crate::endings::{mark, Stage};
 use crate::{
     brutal::BrutalConfig,
     config::{Config, Hysteria2Config, Hysteria2MasqueradeConfig, NetKind, RouteContext, Rule},
@@ -170,30 +171,59 @@ impl Server {
         loop {
             tokio::select! {
                 incoming=endpoint.accept()=>{
-                    let Some(incoming)=incoming else{break;};
+                    let Some(incoming) = incoming else {
+                        break;
+                    };
                     trace("QUIC incoming");
-                    let Ok((permit,pre_auth))=limit.acquire_ip(incoming.remote_address().ip()) else {crate::stats::inc(&crate::stats::HY.capacity);incoming.refuse();continue;};
-                    let (conf,rules,proof,tcp_slots,udp_slots,cc_rx,masq,tag)=(conf.clone(),rules.clone(),self.proof.clone(),tcp_slots.clone(),udp_slots.clone(),cc_rx.clone(),masq.clone(),tag.clone());
-                    tokio::spawn(crate::runtime::scope_pre_auth(pre_auth, async move{
+                    let Ok((permit, pre_auth)) = limit.acquire_ip(incoming.remote_address().ip()) else {
+                        crate::stats::inc(&crate::stats::HY.capacity);
+                        incoming.refuse();
+                        continue;
+                    };
+                    let (conf, rules, proof, tcp_slots, udp_slots, cc_rx, masq, tag) = (
+                        conf.clone(),
+                        rules.clone(),
+                        self.proof.clone(),
+                        tcp_slots.clone(),
+                        udp_slots.clone(),
+                        cc_rx.clone(),
+                        masq.clone(),
+                        tag.clone(),
+                    );
+                    tokio::spawn(crate::runtime::scope_pre_auth(pre_auth, async move {
                         let _task = crate::stats::CounterGuard::enter(&crate::stats::ACTIVE_TASKS);
-                        let _permit=permit;
-                        let h=Duration::from_secs(conf.handshake_timeout_seconds);
-                        match timeout(h,incoming).await {
-                            Ok(Ok(conn)) => {
+                        let _permit = permit;
+                        let _ = crate::stats::HY
+                            .connection
+                            .observe(Stage::Quic, async move {
+                                let h = Duration::from_secs(conf.handshake_timeout_seconds);
+                                let conn = timeout(h, incoming).await?.map_err(net_error)?;
                                 trace("QUIC established");
-                                let Some(_quic_lease) = crate::quic_socket::QuicConnLease::try_enter(conn.clone(), down_mbps) else {
+                                let Some(_quic_lease) =
+                                    crate::quic_socket::QuicConnLease::try_enter(conn.clone(), down_mbps)
+                                else {
                                     crate::stats::inc(&crate::stats::HY.capacity);
                                     conn.close(0u32.into(), b"memory budget exhausted");
-                                    return;
+                                    return Err(io::ErrorKind::PermissionDenied.into());
                                 };
-                                if let Err(e)=serve(conn,&proof,&cc_rx,masq.as_ref().as_ref(),&tag,conf,rules,tcp_slots,udp_slots).await{trace(e);}
-                            }
-                            Ok(Err(e))=>trace(e),
-                            Err(_)=>trace("QUIC handshake timeout"),
-                        }
+                                mark(Stage::Auth);
+                                serve(
+                                    conn,
+                                    &proof,
+                                    &cc_rx,
+                                    masq.as_ref().as_ref(),
+                                    &tag,
+                                    conf,
+                                    rules,
+                                    tcp_slots,
+                                    udp_slots,
+                                )
+                                .await
+                            })
+                            .await
+                            .inspect_err(|e| trace(e));
                     }));
                 }
-
             }
         }
         Ok(())
@@ -647,6 +677,7 @@ async fn serve(
         auth(conn.clone(), proof, cc_rx, masq),
     )
     .await??;
+    mark(Stage::Session);
     let udp = udp::run(
         conn.clone(),
         conf.clone(),
@@ -663,14 +694,34 @@ async fn serve(
                     let (mut send,recv)=io.map_err(net_error)?;
                     if let Ok(permit)=tcp_slots.clone().try_acquire_owned(){
                         let conf=conf.clone();let rules=rules.clone();let tag=tag.to_owned();
-                        let account=lease.0.clone();streams.spawn(async move{if open(tokio::io::join(recv,send),&conf,&rules,&tag,permit,account).await.is_err(){crate::stats::inc(&crate::stats::HY.errors);}});
+                        let account = lease.0.clone();
+                        streams.spawn(async move {
+                            let result = crate::stats::HY
+                                .stream
+                                .observe(
+                                    Stage::Command,
+                                    open(
+                                        tokio::io::join(recv, send),
+                                        &conf,
+                                        &rules,
+                                        &tag,
+                                        permit,
+                                        account,
+                                    ),
+                                )
+                                .await;
+                            if result.as_ref().is_err_and(|e| !crate::stats::is_idle(e)) {
+                                crate::stats::inc(&crate::stats::HY.errors);
+                            }
+                        });
                     } else {crate::stats::inc(&crate::stats::HY.capacity);let _=send.reset(0u32.into());}
                 }
                 _=streams.join_next(), if !streams.is_empty()=>{}
             }
         }
     };
-    tokio::select! {r=udp=>r,r=tcp=>r}
+    let result = tokio::select! {r=udp=>r,r=tcp=>r};
+    crate::endings::quic_session(result, &conn)
 }
 async fn open<S: AsyncRead + AsyncWrite + Unpin + 'static>(
     mut io: S,
@@ -710,17 +761,26 @@ async fn open<S: AsyncRead + AsyncWrite + Unpin + 'static>(
         user: Some(account.name()),
         protocol: None,
     };
+    mark(Stage::Dial);
     let result = timeout(dial, connect_for(&target, conf, rules, &ctx)).await;
-    let Ok(Ok(upstream)) = result else {
-        let _ = timeout(
-            h,
-            send_response(&mut io, 1, b"destination unavailable or denied"),
-        )
-        .await;
-        let _ = io.shutdown().await;
-        return Err(io::ErrorKind::PermissionDenied.into());
+    let upstream = match result
+        .map_err(io::Error::from)
+        .and_then(|v| v.map_err(crate::outbound::dial_error))
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = timeout(
+                h,
+                send_response(&mut io, 1, b"destination unavailable or denied"),
+            )
+            .await;
+            let _ = io.shutdown().await;
+            return Err(e);
+        }
     };
+    mark(Stage::Reply);
     timeout(h, send_response(&mut io, 0, b"")).await??;
+    mark(Stage::Relay);
     crate::transfer_sized(
         io,
         account.meter(upstream.stream),

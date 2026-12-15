@@ -1,6 +1,7 @@
 //! VLESS over REALITY TLS 1.3, with handshake fallback and xtls-rprx-vision.
 use crate::{
     config::{Config, NetKind, RealityConfig, RouteContext, Rule},
+    endings::Stage,
     fallback::Prefixed,
     inbound::{valid_host, Target},
     outbound::connect_for,
@@ -626,27 +627,33 @@ impl Server {
         });
 
         let mut wire = Vec::new();
-        let Ok(mut raw) = hello_bytes(&mut socket, &mut wire).await else {
-            if self.fallback.is_some() && !wire.is_empty() {
-                trace("non-ClientHello traffic routed to REALITY fallback");
-                let upstream = resolve_fallback_dial(dial_task.take()).await;
-                return Ok(AuthResult::Fallback {
-                    client: Prefixed::new(socket, wire),
-                    upstream,
-                });
+        let mut raw = match hello_bytes(&mut socket, &mut wire).await {
+            Ok(value) => value,
+            Err(error) => {
+                if self.fallback.is_some() && !wire.is_empty() {
+                    trace("non-ClientHello traffic routed to REALITY fallback");
+                    let upstream = resolve_fallback_dial(dial_task.take()).await;
+                    return Ok(AuthResult::Fallback {
+                        client: Prefixed::new(socket, wire),
+                        upstream,
+                    });
+                }
+                return Err(error);
             }
-            return Err(auth_error());
         };
         let raw_ch = raw.clone();
-        let Ok(parsed) = parse_hello(&raw) else {
-            if self.fallback.is_some() {
-                let upstream = resolve_fallback_dial(dial_task.take()).await;
-                return Ok(AuthResult::Fallback {
-                    client: Prefixed::new(socket, wire),
-                    upstream,
-                });
+        let parsed = match parse_hello(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                if self.fallback.is_some() {
+                    let upstream = resolve_fallback_dial(dial_task.take()).await;
+                    return Ok(AuthResult::Fallback {
+                        client: Prefixed::new(socket, wire),
+                        upstream,
+                    });
+                }
+                return Err(error);
             }
-            return Err(auth_error());
         };
         trace(format_args!(
             "ClientHello parsed with {} suitable key shares",
@@ -827,14 +834,29 @@ impl Server {
         conf: Arc<Config>,
         rules: Arc<Vec<Rule>>,
     ) -> io::Result<()> {
+        let mut stage = Stage::Setup;
+        let result = self.serve_inner(socket, conf, rules, &mut stage).await;
+        crate::stats::REALITY.connection.record(stage, &result);
+        result
+    }
+
+    async fn serve_inner(
+        self: &Arc<Self>,
+        socket: TcpStream,
+        conf: Arc<Config>,
+        rules: Arc<Vec<Rule>>,
+        stage: &mut Stage,
+    ) -> io::Result<()> {
         socket.set_nodelay(true)?;
         let peer = socket.peer_addr().ok();
         let local = socket.local_addr().ok();
         let h = Duration::from_secs(conf.handshake_timeout_seconds);
         let dial = Duration::from_secs(conf.connect_timeout_seconds);
+        *stage = Stage::Hello;
         let auth = timeout(h, self.authorize(socket, peer, local, dial)).await??;
         let tls_stream = match auth {
             AuthResult::Fallback { client, upstream } => {
+                *stage = Stage::Fallback;
                 if let Some(up) = upstream {
                     return crate::transfer_sized(
                         client,
@@ -873,6 +895,7 @@ impl Server {
                 hs_record_lens,
                 ticket_lens,
             } => {
+                *stage = Stage::Tls;
                 timeout(
                     h,
                     crate::reality_tls13::accept(
@@ -898,11 +921,15 @@ impl Server {
             }
         };
         trace("REALITY TLS handshake complete");
+        *stage = Stage::Transport;
         match &self.transport {
-            None => self.serve_vless_direct(tls_stream, &conf, &rules).await,
+            None => {
+                self.serve_vless_direct(tls_stream, &conf, &rules, stage)
+                    .await
+            }
             Some(crate::ws::InboundTransport::Single(ws)) => {
                 let inner = timeout(h, crate::ws::accept(Box::new(tls_stream), ws)).await??;
-                self.serve_vless(inner, &conf, &rules).await
+                self.serve_vless(inner, &conf, &rules, stage).await
             }
             Some(crate::ws::InboundTransport::Multi { mode, .. }) => {
                 crate::h2::serve_transport(
@@ -914,7 +941,14 @@ impl Server {
                         let me = self.clone();
                         let conf = conf.clone();
                         let rules = rules.clone();
-                        async move { me.serve_vless(inner, &conf, &rules).await }
+                        async move {
+                            let mut stream_stage = Stage::Request;
+                            let result = me
+                                .serve_vless(inner, &conf, &rules, &mut stream_stage)
+                                .await;
+                            crate::stats::REALITY.stream.record(stream_stage, &result);
+                            result
+                        }
                     },
                 )
                 .await
@@ -927,8 +961,10 @@ impl Server {
         mut stream: crate::reality_tls13::Tls13Stream<TcpStream>,
         conf: &Arc<Config>,
         rules: &Arc<Vec<Rule>>,
+        stage: &mut Stage,
     ) -> io::Result<()> {
         let h = Duration::from_secs(conf.handshake_timeout_seconds);
+        *stage = Stage::Request;
         let request = timeout(h, vless_request(&mut stream, &self.uid)).await??;
         trace("VLESS authenticated request parsed");
         if request.flow == Flow::Vision {
@@ -941,18 +977,21 @@ impl Server {
                 user: Some(request.lease.0.name()),
                 protocol: None,
             };
+            *stage = Stage::Dial;
             let out = timeout(dial, connect_for(&request.target, conf, rules, &ctx))
                 .await?
-                .map_err(|_| io::Error::other("VLESS target unavailable or denied"))?;
+                .map_err(crate::outbound::dial_error)?;
+            *stage = Stage::Reply;
             timeout(dial, async {
                 stream.write_all(&[0, 0]).await?;
                 stream.flush().await
             })
             .await??;
             let metered = request.lease.0.meter(out.stream);
+            *stage = Stage::Vision;
             return relay_vision(stream, metered, &request.user_uuid, idle).await;
         }
-        self.dispatch_vless_request(stream, request, conf, rules)
+        self.dispatch_vless_request(stream, request, conf, rules, stage)
             .await
     }
 
@@ -961,14 +1000,16 @@ impl Server {
         mut stream: S,
         conf: &Arc<Config>,
         rules: &Arc<Vec<Rule>>,
+        stage: &mut Stage,
     ) -> io::Result<()> {
         let h = Duration::from_secs(conf.handshake_timeout_seconds);
+        *stage = Stage::Request;
         let request = timeout(h, vless_request(&mut stream, &self.uid)).await??;
         trace("VLESS authenticated request parsed");
         if request.flow == Flow::Vision {
             return Err(bad("xtls-rprx-vision requires direct TCP transport"));
         }
-        self.dispatch_vless_request(stream, request, conf, rules)
+        self.dispatch_vless_request(stream, request, conf, rules, stage)
             .await
     }
 
@@ -978,6 +1019,7 @@ impl Server {
         request: VlessRequest,
         conf: &Arc<Config>,
         rules: &Arc<Vec<Rule>>,
+        stage: &mut Stage,
     ) -> io::Result<()> {
         let dial = Duration::from_secs(conf.connect_timeout_seconds);
         let idle = Duration::from_secs(conf.idle_timeout_seconds);
@@ -989,24 +1031,30 @@ impl Server {
                 user: Some(request.lease.0.name()),
                 protocol: None,
             };
+            *stage = Stage::Dial;
             let udp = timeout(
                 dial,
                 crate::vmess::connect_udp_ctx(&request.target, conf, rules, &ctx),
             )
             .await??;
+            *stage = Stage::Reply;
             timeout(dial, async {
                 stream.write_all(&[0, 0]).await?;
                 stream.flush().await
             })
             .await??;
+            *stage = Stage::Udp;
             relay_udp(stream, udp, &request.lease.0, idle).await
         } else if crate::mux::is_mux_target(&request.target.host) {
+            *stage = Stage::Reply;
             timeout(dial, async {
                 stream.write_all(&[0, 0]).await?;
                 stream.flush().await
             })
             .await??;
+            *stage = Stage::Mux;
             crate::mux::serve(
+                &crate::stats::REALITY.mux_stream,
                 Box::new(stream),
                 conf.clone(),
                 rules.clone(),
@@ -1022,15 +1070,18 @@ impl Server {
                 user: Some(request.lease.0.name()),
                 protocol: None,
             };
+            *stage = Stage::Dial;
             let out = timeout(dial, connect_for(&request.target, conf, rules, &ctx))
                 .await?
-                .map_err(|_| io::Error::other("VLESS target unavailable or denied"))?;
+                .map_err(crate::outbound::dial_error)?;
+            *stage = Stage::Reply;
             timeout(dial, async {
                 stream.write_all(&[0, 0]).await?;
                 stream.flush().await
             })
             .await??;
             let metered = request.lease.0.meter(out.stream);
+            *stage = Stage::Relay;
             crate::transfer_sized(stream, metered, idle, conf.relay_buffer_bytes).await
         }
     }
@@ -1671,7 +1722,7 @@ where
     };
     tokio::select! {
         r = async { tokio::try_join!(upload, download) } => r.map(|_| ()),
-        _ = deadline => Err(io::ErrorKind::TimedOut.into()),
+        _ = deadline => Err(crate::stats::idle_expiry()),
     }
 }
 async fn relay_udp<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1733,7 +1784,7 @@ async fn relay_udp<S: AsyncRead + AsyncWrite + Unpin>(
             sleep(idle - quiet).await;
         }
     };
-    tokio::select! {r=send=>r,r=recv=>r,_=deadline=>Err(io::ErrorKind::TimedOut.into())}
+    tokio::select! {r=send=>r,r=recv=>r,_=deadline=>Err(crate::stats::idle_expiry())}
 }
 #[cfg(test)]
 mod tests {

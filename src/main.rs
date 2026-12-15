@@ -6,6 +6,7 @@ mod api;
 mod brutal;
 mod config;
 mod dns;
+mod endings;
 mod fallback;
 mod geo;
 mod h2;
@@ -298,7 +299,7 @@ async fn copy_adaptive_step<S: AsyncRead + AsyncWrite + Unpin>(
             return Poll::Ready(Ok(true));
         }
         if now.duration_since(newest) >= idle {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+            return Poll::Ready(Err(crate::stats::idle_expiry()));
         }
         // Schedule buffer shrink at SHRINK_IDLE_DURATION even if the connection stays idle.
         let base = tuning::adaptive_step(0, tuning::pressure_level());
@@ -353,7 +354,7 @@ async fn copy_adaptive_step<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::select! {
         biased;
         r = res => r,
-        _ = expiry => Err(io::ErrorKind::TimedOut.into()),
+        _ = expiry => Err(crate::stats::idle_expiry()),
     }
 }
 

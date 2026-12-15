@@ -1,4 +1,5 @@
 //! VMess AEAD version 1. Scoped to raw TCP transport, with direct TCP or UDP exits.
+use crate::endings::{mark, Stage};
 use crate::{
     config::{Config, NetKind, RouteContext, Rule, VmessConfig},
     inbound::{valid_host, Target},
@@ -266,6 +267,7 @@ impl Server {
         if let (Some(_), Some(fb)) = (&self.tls, &self.fallback) {
             let mut lead = [0u8; 1];
             if timeout(hs, socket.peek(&mut lead)).await?? == 1 && lead[0] != 22 {
+                mark(Stage::Fallback);
                 return crate::fallback::forward_with(
                     socket,
                     fb,
@@ -278,6 +280,7 @@ impl Server {
             }
         }
         let stream: Stream = if let Some(tls) = &self.tls {
+            mark(Stage::Tls);
             Box::new(timeout(hs, tls.accept(socket)).await??)
         } else {
             Box::new(socket)
@@ -285,6 +288,7 @@ impl Server {
         match &self.transport {
             None => self.serve_session(stream, &conf, &rules).await,
             Some(crate::ws::InboundTransport::Single(ws)) => {
+                mark(Stage::Transport);
                 let s = timeout(hs, crate::ws::accept(stream, ws)).await??;
                 self.serve_session(s, &conf, &rules).await
             }
@@ -294,6 +298,7 @@ impl Server {
                 } else {
                     stream
                 };
+                mark(Stage::Transport);
                 crate::h2::serve_transport(
                     s,
                     mode.clone(),
@@ -303,7 +308,12 @@ impl Server {
                         let me = self.clone();
                         let conf = conf.clone();
                         let rules = rules.clone();
-                        async move { me.serve_session(inner, &conf, &rules).await }
+                        async move {
+                            crate::stats::VM
+                                .stream
+                                .observe(Stage::Auth, me.serve_session(inner, &conf, &rules))
+                                .await
+                        }
                     },
                 )
                 .await
@@ -318,6 +328,7 @@ impl Server {
         rules: &Arc<Vec<Rule>>,
     ) -> io::Result<()> {
         let hs = Duration::from_secs(conf.handshake_timeout_seconds);
+        mark(Stage::Auth);
         let (req, lease) = timeout(hs, self.hello(&mut stream)).await??;
         let dial = Duration::from_secs(conf.connect_timeout_seconds);
         let idle = Duration::from_secs(conf.idle_timeout_seconds);
@@ -329,14 +340,20 @@ impl Server {
                 user: Some(lease.0.name()),
                 protocol: None,
             };
+            mark(Stage::Dial);
             let sock = timeout(dial, connect_udp_ctx(&req.target, conf, rules, &ctx)).await??;
+            mark(Stage::Reply);
             timeout(idle, response_header(&mut stream, &req)).await??;
+            mark(Stage::Udp);
             relay_udp(stream, sock, &lease.0, req, idle).await
         } else if crate::mux::is_mux_target(&req.target.host) {
+            mark(Stage::Reply);
             timeout(idle, response_header(&mut stream, &req)).await??;
             let (relay_stream, bridge) = tokio::io::duplex(32768);
             let relay_task = relay_tcp(stream, Box::new(bridge), req, idle);
+            mark(Stage::Mux);
             let mux_task = crate::mux::serve(
+                &crate::stats::VM.mux_stream,
                 Box::new(relay_stream),
                 conf.clone(),
                 rules.clone(),
@@ -355,10 +372,13 @@ impl Server {
                 user: Some(lease.0.name()),
                 protocol: None,
             };
+            mark(Stage::Dial);
             let out = timeout(dial, connect_for(&req.target, conf, rules, &ctx))
                 .await?
-                .map_err(|_| io::Error::other("VMess destination unavailable or denied"))?;
+                .map_err(crate::outbound::dial_error)?;
+            mark(Stage::Reply);
             timeout(idle, response_header(&mut stream, &req)).await??;
+            mark(Stage::Relay);
             relay_tcp(stream, lease.0.meter(out.stream), req, idle).await
         }
     }
@@ -654,7 +674,7 @@ async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
     };
     tokio::select! {
         r=async{tokio::try_join!(a,b)}=>r.map(|_|()),
-        _=clock.until(limit)=>Err(io::ErrorKind::TimedOut.into()),
+        _=clock.until(limit)=>Err(crate::stats::idle_expiry()),
     }
 }
 pub(crate) async fn connect_udp_ctx(
@@ -667,11 +687,11 @@ pub(crate) async fn connect_udp_ctx(
         return router
             .connect_udp(target, rules, ctx)
             .await
-            .map_err(|_| io::Error::other("VMess UDP destination unreachable or denied"));
+            .map_err(crate::outbound::dial_error);
     }
     for addr in permitted_for(target, conf, rules, ctx)
         .await
-        .map_err(|_| io::Error::other("VMess UDP destination denied"))?
+        .map_err(crate::outbound::dial_error)?
     {
         let addr = match addr {
             SocketAddr::V6(x) if x.ip().to_ipv4_mapped().is_some() => {
@@ -729,7 +749,7 @@ async fn relay_udp<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::select! {
         r=a=>r,
         r=b=>r,
-        _=clock.until(limit)=>Err(io::ErrorKind::TimedOut.into()),
+        _=clock.until(limit)=>Err(crate::stats::idle_expiry()),
     }
 }
 #[cfg(test)]

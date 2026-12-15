@@ -224,6 +224,7 @@ impl Drop for Session {
     }
 }
 struct Session {
+    ending: crate::endings::UdpSession,
     abort: tokio::task::AbortHandle,
     input: mpsc::Sender<Payload>,
     active: Instant,
@@ -380,7 +381,7 @@ pub async fn run(
                 None
             },
             _=cleanup.tick()=>{
-                sessions.retain(|_,s|s.active.elapsed()<idle&&!s.input.is_closed());
+                sessions.retain(|_,s|s.ending.retain(s.active.elapsed()>=idle,s.input.is_closed()));
                 if sessions.is_empty() && sessions.capacity() > 64 {
                     sessions.shrink_to_fit();
                 }
@@ -390,7 +391,9 @@ pub async fn run(
         };
         match event {
             Some(Message::Close(id)) => {
-                sessions.remove(&id);
+                if let Some(mut session) = sessions.remove(&id) {
+                    session.ending.dissociate();
+                }
                 fragments.retain(|(assoc, _), _| *assoc != id);
             }
             Some(Message::Packet(packet, mode)) => {
@@ -412,6 +415,7 @@ pub async fn run(
                     sessions.insert(
                         id,
                         Session {
+                            ending: crate::endings::UdpSession::new(&TUIC.udp_session),
                             abort,
                             input,
                             active: Instant::now(),
@@ -470,6 +474,7 @@ mod tests {
                 std::future::pending::<()>().await;
             });
             let session = Session {
+                ending: crate::endings::UdpSession::new(&TUIC.udp_session),
                 input,
                 abort: task.abort_handle(),
                 active: Instant::now(),

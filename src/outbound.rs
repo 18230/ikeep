@@ -1077,6 +1077,13 @@ fn parse_probe_target(url: &str) -> Target {
     }
 }
 
+pub(crate) fn dial_error(outcome: Outcome) -> io::Error {
+    match outcome {
+        Outcome::Rejected => io::ErrorKind::PermissionDenied.into(),
+        _ => io::Error::other("target unavailable"),
+    }
+}
+
 pub async fn connect_for(
     t: &Target,
     conf: &Config,

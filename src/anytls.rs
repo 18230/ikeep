@@ -1,4 +1,5 @@
 //! AnyTLS v1/v2 TCP streams over standard server TLS, with UoT v2, fallback, and padding scheme.
+use crate::endings::{mark, Stage};
 use crate::{
     config::{AnyTlsConfig, Config, NetKind, RouteContext, Rule},
     fallback::Prefixed,
@@ -121,6 +122,7 @@ impl Server {
         if let Some(fb) = &self.fallback {
             let mut lead = [0u8; 1];
             if timeout(hs, sock.peek(&mut lead)).await?? == 1 && lead[0] != 22 {
+                mark(Stage::Fallback);
                 return crate::fallback::forward_with(
                     sock,
                     fb,
@@ -132,7 +134,9 @@ impl Server {
                 .await;
             }
         }
+        mark(Stage::Tls);
         let mut stream = timeout(hs, self.tls.accept(sock)).await??;
+        mark(Stage::Auth);
         let mut captured = Vec::new();
         let (first, lease) = if self.fallback.is_some() {
             let res = timeout(hs, async {
@@ -149,11 +153,12 @@ impl Server {
                 Ok::<_, io::Error>((first, lease))
             })
             .await;
-            match res {
-                Ok(Ok(pair)) => pair,
-                _ => {
+            match res.map_err(io::Error::from).and_then(|v| v) {
+                Ok(pair) => pair,
+                Err(e) => {
                     if let Some(fb) = &self.fallback {
                         if !captured.is_empty() {
+                            mark(Stage::Fallback);
                             return crate::fallback::forward_with(
                                 Prefixed::new(stream, captured),
                                 fb,
@@ -165,7 +170,7 @@ impl Server {
                             .await;
                         }
                     }
-                    return Err(io::ErrorKind::PermissionDenied.into());
+                    return Err(e);
                 }
             }
         } else {
@@ -201,6 +206,7 @@ impl Server {
             (Some((scheme, _)), None) if version >= 2 => Some(scheme.clone()),
             _ => None,
         };
+        mark(Stage::Session);
         session(
             stream,
             version,
@@ -434,19 +440,26 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
         let driver = drive(&mut read, shared, padding_scheme, tx);
         let writer = async {
             let mut workspace = Vec::new();
+            let mut alerted = false;
             while let Some(f) = queue.recv().await {
                 f.write(&mut write, &mut workspace).await?;
+                alerted |= f.kind == ALERT;
                 if f.kind == PSH && !f.data.is_empty() {
                     clock.touch();
                 }
             }
-            write.shutdown().await
+            write.shutdown().await?;
+            if alerted {
+                Err(invalid("AnyTLS unsupported or out-of-order frame"))
+            } else {
+                Ok(())
+            }
         };
         tokio::try_join!(driver, writer).map(|_| ())
     };
     tokio::select! {
         r=io=>r,
-        _=clock.idle(idle)=>Err(io::ErrorKind::TimedOut.into()),
+        _=clock.idle(idle)=>Err(crate::stats::idle_expiry()),
     }
 }
 async fn output(tx: &mpsc::Sender<Frame>, frame: Frame) -> io::Result<()> {
@@ -504,8 +517,10 @@ async fn drive<R: AsyncRead + Unpin>(
                 let permit = shared.quota.clone().try_acquire_owned();
                 if let (true, Ok(permit)) = (active.len() < STREAM_LIMIT, permit) {
                     let (input, rx) = StreamQueue::with_session(session.clone());
-                    let abort =
-                        workers.spawn(stream_worker(shared.clone(), f.id, rx, tx.clone(), permit));
+                    let abort = workers.spawn(crate::stats::ANY.stream.observe(
+                        Stage::Command,
+                        stream_worker(shared.clone(), f.id, rx, tx.clone(), permit),
+                    ));
                     active.insert(f.id, StreamSlot { input, abort });
                     shared.clock.touch();
                 } else {
@@ -593,19 +608,27 @@ async fn stream_worker(
     mut input: StreamInput,
     tx: mpsc::Sender<Frame>,
     _permit: OwnedSemaphorePermit,
-) {
+) -> io::Result<()> {
     let hs = Duration::from_secs(shared.conf.handshake_timeout_seconds);
-    let Ok(Ok((mut target, early))) = timeout(hs, read_destination(&mut input)).await else {
-        let _ = deny(&tx, shared.version, id, "invalid or incomplete destination").await;
-        return;
+    let (mut target, early) = match timeout(hs, read_destination(&mut input))
+        .await
+        .map_err(io::Error::from)
+        .and_then(|v| v)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = deny(&tx, shared.version, id, "invalid or incomplete destination").await;
+            return Err(e);
+        }
     };
     if target.host.eq_ignore_ascii_case("sp.v2.udp-over-tcp.arpa")
         || crate::mux::is_mux_target(&target.host)
     {
-        if shared.version >= 2 && output(&tx, Frame::empty(SYNACK, id)).await.is_err() {
-            return;
+        mark(Stage::Reply);
+        if shared.version >= 2 {
+            output(&tx, Frame::empty(SYNACK, id)).await?;
         }
-        bridge_virtual(
+        return bridge_virtual(
             shared,
             id,
             input,
@@ -614,7 +637,6 @@ async fn stream_worker(
             crate::mux::is_mux_target(&target.host),
         )
         .await;
-        return;
     }
     let sniffed = if shared.conf.sniff && !early.is_empty() {
         crate::sniff::sniff_bytes(&early)
@@ -634,18 +656,26 @@ async fn stream_worker(
         protocol: sniffed.protocol,
     };
     let dial = Duration::from_secs(shared.conf.connect_timeout_seconds);
-    let Ok(Ok(upstream)) = timeout(
+    mark(Stage::Dial);
+    let upstream = match timeout(
         dial,
         connect_for(&target, &shared.conf, &shared.rules, &ctx),
     )
     .await
-    else {
-        let _ = deny(&tx, shared.version, id, "destination unavailable or denied").await;
-        return;
+    .map_err(io::Error::from)
+    .and_then(|v| v.map_err(crate::outbound::dial_error))
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = deny(&tx, shared.version, id, "destination unavailable or denied").await;
+            return Err(e);
+        }
     };
-    if shared.version >= 2 && output(&tx, Frame::empty(SYNACK, id)).await.is_err() {
-        return;
+    mark(Stage::Reply);
+    if shared.version >= 2 {
+        output(&tx, Frame::empty(SYNACK, id)).await?;
     }
+    mark(Stage::Relay);
     let (mut read, mut write) = tokio::io::split(shared.account.meter(upstream.stream));
     let clock = Counter::new();
     let fin_sent = AtomicBool::new(false);
@@ -679,11 +709,12 @@ async fn stream_worker(
     };
     let result = tokio::select! {
        r = async { tokio::try_join!(a, b) } => r.map(|_| ()),
-       _ = clock.idle(Duration::from_secs(shared.conf.idle_timeout_seconds)) => Err(io::ErrorKind::TimedOut.into()),
+       _ = clock.idle(Duration::from_secs(shared.conf.idle_timeout_seconds)) => Err(crate::stats::idle_expiry()),
     };
     if result.is_err() && !fin_sent.swap(true, Relaxed) {
         let _ = output(&tx, Frame::empty(FIN, id)).await;
     }
+    result
 }
 async fn bridge_virtual(
     shared: Arc<Session>,
@@ -692,7 +723,8 @@ async fn bridge_virtual(
     tx: mpsc::Sender<Frame>,
     early: Vec<u8>,
     is_mux: bool,
-) {
+) -> io::Result<()> {
+    mark(if is_mux { Stage::Mux } else { Stage::Udp });
     let (relay, bridge) = tokio::io::duplex(32768);
     let (mut from_relay, mut to_relay) = tokio::io::split(bridge);
     let send = async {
@@ -714,18 +746,19 @@ async fn bridge_virtual(
             output(&tx, Frame::with(PSH, id, data[..n].to_vec())).await?;
         }
     };
-    if is_mux {
+    let result = if is_mux {
         tokio::select! {
-            _ = crate::mux::serve(Box::new(relay), shared.conf.clone(), shared.rules.clone(), shared.account.clone(), shared.tag.clone()) => {},
-            _ = async { tokio::try_join!(send, receive) } => {},
+            r = crate::mux::serve(&crate::stats::ANY.mux_stream,Box::new(relay), shared.conf.clone(), shared.rules.clone(), shared.account.clone(), shared.tag.clone()) => r,
+            r = async { tokio::try_join!(send, receive) } => r.map(|_|()),
         }
     } else {
         tokio::select! {
-            _ = crate::trojan_udp::relay_uot(relay, &shared.conf, &shared.rules, &shared.account, Some(&shared.tag)) => {},
-            _ = async { tokio::try_join!(send, receive) } => {},
+            r = crate::trojan_udp::relay_uot(relay, &shared.conf, &shared.rules, &shared.account, Some(&shared.tag)) => r,
+            r = async { tokio::try_join!(send, receive) } => r.map(|_|()),
         }
-    }
+    };
     let _ = output(&tx, Frame::empty(FIN, id)).await;
+    result
 }
 #[cfg(test)]
 pub(crate) async fn fuzz_parse(data: &[u8]) {
