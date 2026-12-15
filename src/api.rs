@@ -1281,7 +1281,7 @@ mod tests {
             "GET /version HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret\r\n\r\n",
         )
         .await;
-        assert!(ver.contains("0.9.3"));
+        assert!(ver.contains(env!("CARGO_PKG_VERSION")));
 
         let conns = http_req(
             addr,
