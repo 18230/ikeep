@@ -27,7 +27,7 @@ impl Quic {
     fn resolve(self, protocol: Protocol, down_mbps: Option<u64>) -> io::Result<Self> {
         let bandwidth = down_mbps.unwrap_or(0);
         match (self, protocol) {
-            (Self::Auto, Protocol::Hysteria2) if bandwidth > 0 => Ok(Self::Brutal),
+            // Start with BBR until the authenticated HY2 request supplies a rate.
             (Self::Auto, Protocol::Hysteria2) => Ok(Self::Bbr),
             (Self::Auto, Protocol::Tuic) => Ok(Self::Cubic),
             (Self::Brutal, _) if bandwidth == 0 => Err(io::Error::new(
@@ -160,12 +160,7 @@ tuic:
         let hy = cfg.hysteria2[0].congestion_control;
         let tuic = cfg.tuic[0].congestion_control.unwrap_or_default();
         for rate in [None, Some(0), Some(200)] {
-            let expected = if rate == Some(200) {
-                Quic::Brutal
-            } else {
-                Quic::Bbr
-            };
-            assert_eq!(hy.resolve(Hysteria2, rate).unwrap(), expected);
+            assert_eq!(hy.resolve(Hysteria2, rate).unwrap(), Quic::Bbr);
             assert_eq!(tuic.resolve(Tuic, rate).unwrap(), Quic::Cubic);
         }
     }

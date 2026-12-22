@@ -1,4 +1,6 @@
 //! Hysteria 2 over QUIC and HTTP/3 authentication, with optional Salamander obfuscation and masquerade.
+#[path = "hysteria2_cc.rs"]
+mod cc;
 #[path = "hysteria2_udp.rs"]
 pub(crate) mod udp;
 use crate::endings::{mark, Stage};
@@ -10,9 +12,7 @@ use crate::{
 };
 use bytes::{Buf, Bytes};
 use http::{Method, Request, Response, StatusCode};
-use quinn::{
-    crypto::rustls::QuicServerConfig, Connection, Endpoint, ServerConfig, TransportConfig,
-};
+use quinn::{crypto::rustls::QuicServerConfig, Connection, Endpoint, ServerConfig};
 use sha2::{Digest, Sha256};
 use std::{io, sync::Arc, time::Duration};
 
@@ -51,7 +51,7 @@ pub struct Server {
     pub quic: ServerConfig,
     pub obfs_key: Option<Zeroizing<Vec<u8>>>,
     proof: Arc<Proofs>,
-    cc_rx: String,
+    policy: Arc<cc::Policy>,
     masquerade: Option<Hysteria2MasqueradeConfig>,
     down_mbps: Option<u64>,
 }
@@ -96,10 +96,7 @@ impl Server {
                 parse_masq_proxy(url)?;
             }
         }
-        let cc_rx = match (opts.ignore_client_bandwidth, opts.up_mbps) {
-            (false, Some(mbps)) if mbps > 0 => mbps.saturating_mul(125_000).to_string(),
-            _ => "auto".to_owned(),
-        };
+        let policy = cc::Policy::new(opts, idle_seconds)?;
         let proof = Arc::new(users.build(
             format!("hysteria2@{}", opts.listen),
             &opts.users,
@@ -128,24 +125,13 @@ impl Server {
         };
         let crypto = QuicServerConfig::try_from(tls).map_err(net_error)?;
         let mut config = ServerConfig::with_crypto(Arc::new(crypto));
-        let mut tr = TransportConfig::default();
-        tr.max_idle_timeout(Some(
-            quinn::IdleTimeout::try_from(Duration::from_secs(idle_seconds.max(2)))
-                .map_err(net_error)?,
-        ));
-        opts.congestion_control.configure(
-            &mut tr,
-            crate::congestion::Protocol::Hysteria2,
-            opts.down_mbps,
-        )?;
-        crate::quic_socket::configure_transport(&mut tr, opts.up_mbps, opts.down_mbps, 16);
-        config.transport_config(Arc::new(tr));
+        policy.configure(&mut config)?;
         Ok(Self {
             tag: opts.tag.clone().unwrap_or_else(|| "hysteria2".to_owned()),
             quic: config,
             obfs_key,
             proof,
-            cc_rx,
+            policy: Arc::new(policy),
             masquerade: opts.masquerade.clone(),
             down_mbps: opts.down_mbps,
         })
@@ -159,7 +145,7 @@ impl Server {
     ) -> io::Result<()> {
         let tcp_slots = Arc::new(Semaphore::new(conf.max_connections.min(1024)));
         let udp_slots = Arc::new(Semaphore::new(conf.max_connections.min(1024)));
-        let cc_rx = Arc::new(self.cc_rx);
+
         let masq = Arc::new(self.masquerade);
         let tag = Arc::new(self.tag);
         let down_mbps = self.down_mbps;
@@ -176,16 +162,19 @@ impl Server {
                         incoming.refuse();
                         continue;
                     };
-                    let (conf, rules, proof, tcp_slots, udp_slots, cc_rx, masq, tag) = (
+                    let (conf, rules, proof, tcp_slots, udp_slots, masq, tag) = (
                         conf.clone(),
                         rules.clone(),
                         self.proof.clone(),
                         tcp_slots.clone(),
                         udp_slots.clone(),
-                        cc_rx.clone(),
                         masq.clone(),
                         tag.clone(),
                     );
+                    let (connecting, negotiation) = match self.policy.accept(&self.quic, incoming) {
+                        Ok(pair) => pair,
+                        Err(err) => {trace(err); continue;}
+                    };
                     tokio::spawn(crate::runtime::scope_pre_auth(pre_auth, async move {
                         let _task = crate::stats::CounterGuard::enter(&crate::stats::ACTIVE_TASKS);
                         let _permit = permit;
@@ -193,7 +182,7 @@ impl Server {
                             .connection
                             .observe(Stage::Quic, async move {
                                 let h = Duration::from_secs(conf.handshake_timeout_seconds);
-                                let conn = timeout(h, incoming).await?.map_err(net_error)?;
+                                let conn = timeout(h, connecting).await?.map_err(net_error)?;
                                 trace("QUIC established");
                                 let Some(_quic_lease) =
                                     crate::quic_socket::QuicConnLease::try_enter(conn.clone(), down_mbps)
@@ -206,7 +195,7 @@ impl Server {
                                 serve(
                                     conn,
                                     &proof,
-                                    &cc_rx,
+                                    &negotiation,
                                     masq.as_ref().as_ref(),
                                     &tag,
                                     conf,
@@ -226,16 +215,20 @@ impl Server {
     }
 }
 fn parse_masq_proxy(url: &str) -> io::Result<(bool, Target)> {
-    let (is_https, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r, 443)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r, 80)
-    } else {
-        return Err(bad(
-            "Hysteria2 masquerade proxy must start with http:// or https://",
-        ));
+    let uri = url.parse::<http::Uri>().map_err(net_error)?;
+    let (is_https, default_port) = match uri.scheme_str() {
+        Some("http") => (false, 80),
+        Some("https") => (true, 443),
+        _ => {
+            return Err(bad(
+                "Hysteria2 masquerade proxy must start with http:// or https://",
+            ))
+        }
     };
-    let host_port = rest.split('/').next().unwrap_or(rest);
+    let host_port = uri
+        .authority()
+        .ok_or_else(|| bad("missing upstream host"))?
+        .as_str();
     let has_port = if host_port.starts_with('[') {
         host_port.contains("]:")
     } else {
@@ -354,14 +347,137 @@ async fn file_masquerade<T: h3::quic::BidiStream<Bytes>>(
     Ok(())
 }
 
+const MAX_REQUEST: usize = 1024 * 1024;
+
+fn strip_hop_headers(headers: &mut http::HeaderMap) {
+    // Connection can nominate extra fields that must not cross the HTTP hop.
+    let nominated: Vec<_> = headers.get_all("connection").iter().cloned().collect();
+    headers.remove("connection");
+    for value in nominated {
+        if let Ok(names) = value.to_str() {
+            for name in names.split(',') {
+                headers.remove(name.trim());
+            }
+        }
+    }
+    for key in [
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+    ] {
+        headers.remove(key);
+    }
+}
+
+fn upstream_request(
+    req: &Request<()>,
+    base: &http::Uri,
+    rewrite: bool,
+    body: Bytes,
+) -> io::Result<Request<http_body_util::Full<Bytes>>> {
+    let dest = base
+        .authority()
+        .ok_or_else(|| bad("missing upstream host"))?;
+    let host = if rewrite {
+        dest.as_str()
+    } else {
+        req.uri()
+            .authority()
+            .map(|a| a.as_str())
+            .or_else(|| req.headers().get("host").and_then(|v| v.to_str().ok()))
+            .unwrap_or(dest.as_str())
+    };
+    let mut path = format!(
+        "{}/{}",
+        base.path().strip_suffix('/').unwrap_or(base.path()),
+        req.uri()
+            .path()
+            .strip_prefix('/')
+            .unwrap_or(req.uri().path())
+    );
+    for q in [base.query(), req.uri().query()].into_iter().flatten() {
+        path.push(if path.contains('?') { '&' } else { '?' });
+        path.push_str(q);
+    }
+    let mut out = Request::builder()
+        .method(req.method())
+        .uri(path)
+        .body(http_body_util::Full::new(body))
+        .map_err(net_error)?;
+    let headers = out.headers_mut();
+    *headers = req.headers().clone();
+    strip_hop_headers(headers);
+    for k in [
+        "content-length",
+        "expect",
+        "hysteria-auth",
+        "hysteria-cc-rx",
+        "hysteria-padding",
+    ] {
+        headers.remove(k);
+    }
+    headers.insert("host", host.parse().map_err(net_error)?);
+    headers.insert("connection", http::HeaderValue::from_static("close"));
+    Ok(out)
+}
+
 async fn proxy_masquerade<T: h3::quic::BidiStream<Bytes>>(
     req: &Request<()>,
     stream: &mut h3::server::RequestStream<T, Bytes>,
     proxy_url: &str,
     rewrite_host: bool,
     insecure: bool,
+    started: &mut bool,
 ) -> io::Result<()> {
+    use http_body_util::BodyExt;
+    if req.method() == Method::CONNECT {
+        return Err(bad("unsupported HTTP method"));
+    }
+    let base = proxy_url.parse::<http::Uri>().map_err(net_error)?;
     let (is_https, target) = parse_masq_proxy(proxy_url)?;
+    let declared = req
+        .headers()
+        .get("content-length")
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| *n <= MAX_REQUEST)
+                .ok_or_else(|| bad("invalid request length"))
+        })
+        .transpose()?;
+    let mut body = Vec::new();
+    let mut budget = None;
+    while let Some(mut chunk) = stream.recv_data().await.map_err(net_error)? {
+        let limit = declared.unwrap_or(MAX_REQUEST);
+        if chunk.remaining() > limit - body.len() {
+            return Err(bad("request body too large"));
+        }
+        if budget.is_none() && chunk.has_remaining() {
+            budget = Some(
+                crate::tuning::reserve(limit)
+                    .ok_or_else(|| bad("request memory budget exhausted"))?,
+            );
+            if declared.is_some() {
+                body.reserve_exact(limit);
+            }
+        }
+        while chunk.has_remaining() {
+            let data = chunk.chunk();
+            let n = data.len();
+            body.extend_from_slice(data);
+            chunk.advance(n);
+        }
+    }
+    if declared.is_some_and(|n| n != body.len()) {
+        return Err(bad("incomplete request body"));
+    }
+    let request = upstream_request(req, &base, rewrite_host, Bytes::from(body))?;
     let tcp = timeout(Duration::from_secs(5), async {
         let addrs = tokio::net::lookup_host((target.host.as_str(), target.port)).await?;
         for addr in addrs.take(8) {
@@ -378,7 +494,7 @@ async fn proxy_masquerade<T: h3::quic::BidiStream<Bytes>>(
     })
     .await??;
 
-    let mut upstream: crate::outbound::Stream = if is_https {
+    let upstream: crate::outbound::Stream = if is_https {
         let sni = tokio_rustls::rustls::pki_types::ServerName::try_from(target.host.clone())
             .map_err(|_| bad("invalid HTTPS masquerade SNI host"))?;
         let tls = crate::fallback::tls_connector(insecure, &[b"http/1.1"])?;
@@ -391,176 +507,42 @@ async fn proxy_masquerade<T: h3::quic::BidiStream<Bytes>>(
         Box::new(tcp)
     };
 
-    let path_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let host_hdr = if rewrite_host {
-        let default_port = if is_https { 443 } else { 80 };
-        if target.port == default_port {
-            target.host.clone()
-        } else {
-            format!("{}:{}", target.host, target.port)
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(16384)
+        .handshake(hyper_util::rt::TokioIo::new(upstream))
+        .await
+        .map_err(net_error)?;
+    let exchange = async {
+        let response = sender.send_request(request).await.map_err(net_error)?;
+        let (mut parts, mut body) = response.into_parts();
+        strip_hop_headers(&mut parts.headers);
+        parts.version = http::Version::HTTP_3;
+        *started = true;
+        stream
+            .send_response(Response::from_parts(parts, ()))
+            .await
+            .map_err(net_error)?;
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.map_err(net_error)?.into_data() {
+                stream.send_data(data).await.map_err(net_error)?;
+            }
         }
-    } else {
-        req.headers()
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-            .or_else(|| req.uri().authority().map(|a| a.as_str().to_owned()))
-            .unwrap_or_else(|| target.host.clone())
+        Ok(())
     };
-    let mut out = format!(
-        "{} {} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n",
-        req.method(),
-        path_query
-    );
-    for (k, v) in req.headers() {
-        let name = k.as_str();
-        if matches!(
-            name,
-            "host"
-                | "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "hysteria-auth"
-                | "hysteria-cc-rx"
-        ) {
-            continue;
-        }
-        if let Ok(vs) = v.to_str() {
-            out.push_str(&format!("{name}: {vs}\r\n"));
-        }
+    // Drive both halves in the same task. Cancelling authentication drops
+    // the upstream socket, body buffers and budget together.
+    tokio::pin!(exchange);
+    tokio::select! {
+        result=&mut exchange => result,
+        _=connection => exchange.await,
     }
-    let mut req_body = Vec::new();
-    while let Ok(Some(mut chunk)) = stream.recv_data().await {
-        if req_body.len() + chunk.remaining() > 1024 * 1024 {
-            return Err(bad("masquerade request body too large"));
-        }
-        req_body.extend_from_slice(chunk.chunk());
-        chunk.advance(chunk.remaining());
-    }
-    if !req_body.is_empty() {
-        out.push_str(&format!("Content-Length: {}\r\n", req_body.len()));
-    }
-    out.push_str("\r\n");
-    upstream.write_all(out.as_bytes()).await?;
-    if !req_body.is_empty() {
-        upstream.write_all(&req_body).await?;
-    }
-
-    let mut resp_buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let head_end = loop {
-        let n = upstream.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        resp_buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if resp_buf.len() > 16384 {
-            return Err(bad("masquerade response header too large"));
-        }
-    };
-    let head = std::str::from_utf8(&resp_buf[..head_end]).map_err(|_| bad("bad upstream HTTP"))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(502);
-    let mut builder = Response::builder().status(code);
-    let mut is_chunked = false;
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let val = v.trim();
-            if k.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-                continue;
-            }
-            if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("keep-alive") {
-                continue;
-            }
-            builder = builder.header(k.trim(), val);
-        }
-    }
-    let response = builder.body(()).map_err(net_error)?;
-    stream.send_response(response).await.map_err(net_error)?;
-
-    let mut rest = resp_buf.split_off(head_end);
-    if !is_chunked {
-        if !rest.is_empty() {
-            stream
-                .send_data(Bytes::from(std::mem::take(&mut rest)))
-                .await
-                .map_err(net_error)?;
-        }
-        while let Ok(n) = upstream.read(&mut tmp).await {
-            if n == 0 {
-                break;
-            }
-            stream
-                .send_data(Bytes::copy_from_slice(&tmp[..n]))
-                .await
-                .map_err(net_error)?;
-        }
-    } else {
-        // Read full bounded chunked body (up to 4 MiB) or stream chunks cleanly.
-        while rest.len() < 4 * 1024 * 1024 {
-            let n = upstream.read(&mut tmp).await?;
-            if n == 0 {
-                break;
-            }
-            rest.extend_from_slice(&tmp[..n]);
-        }
-        let decoded = decode_chunked(&rest)?;
-        if !decoded.is_empty() {
-            stream
-                .send_data(Bytes::from(decoded))
-                .await
-                .map_err(net_error)?;
-        }
-    }
-    Ok(())
-}
-
-fn decode_chunked(mut input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while !input.is_empty() {
-        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = std::str::from_utf8(&input[..pos]).map_err(|_| bad("bad chunk size"))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16).map_err(|_| bad("bad chunk hex"))?;
-        input = &input[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        if input.len() < size + 2 {
-            out.extend_from_slice(&input[..input.len().min(size)]);
-            break;
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
-    }
-    Ok(out)
 }
 
 type H3 = h3::server::Connection<h3_quinn::Connection, Bytes>;
 async fn auth(
     conn: Connection,
     proof: &Proofs,
-    cc_rx: &str,
+    negotiation: &cc::Negotiation,
     masq: Option<&Hysteria2MasqueradeConfig>,
 ) -> io::Result<(H3, crate::users::Lease)> {
     let mut h3 = h3::server::builder()
@@ -589,6 +571,7 @@ async fn auth(
             .filter(|_| request_ok)
             .and_then(|v| crate::users::authenticate(proof, &v[..]).ok());
         if let Some(lease) = lease {
+            let cc_rx = negotiation.authenticated(req.headers())?;
             let response = Response::builder()
                 .status(233)
                 .header(
@@ -616,12 +599,26 @@ async fn auth(
                 }
             }
             if let Some(proxy_url) = &m.proxy {
-                if proxy_masquerade(&req, &mut stream, proxy_url, m.rewrite_host, m.insecure)
-                    .await
-                    .is_ok()
-                {
-                    let _ = stream.finish().await;
-                    continue;
+                let mut started = false;
+                // A stalled upstream may never wake the request after the
+                // downstream disconnects. Drop it immediately on QUIC close.
+                let result = tokio::select! {
+                    _ = conn.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
+                    result = Box::pin(proxy_masquerade(
+                        &req, &mut stream, proxy_url, m.rewrite_host, m.insecure, &mut started,
+                    )) => result,
+                };
+                match result {
+                    Ok(()) => {
+                        stream.finish().await.map_err(net_error)?;
+                        continue;
+                    }
+                    Err(err) if started => {
+                        trace(err);
+                        stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                        continue;
+                    }
+                    Err(err) => trace(err),
                 }
             }
             let mut builder = Response::builder().status(m.status);
@@ -661,7 +658,7 @@ async fn auth(
 async fn serve(
     conn: Connection,
     proof: &Proofs,
-    cc_rx: &str,
+    negotiation: &cc::Negotiation,
     masq: Option<&Hysteria2MasqueradeConfig>,
     tag: &str,
     conf: Arc<Config>,
@@ -671,7 +668,7 @@ async fn serve(
 ) -> io::Result<()> {
     let (_http3, lease) = timeout(
         Duration::from_secs(conf.handshake_timeout_seconds),
-        auth(conn.clone(), proof, cc_rx, masq),
+        auth(conn.clone(), proof, negotiation, masq),
     )
     .await??;
     mark(Stage::Session);
@@ -682,6 +679,7 @@ async fn serve(
         udp_slots,
         lease.0.clone(),
         tag.to_owned(),
+        negotiation.udp_idle(),
     );
     let tcp = async {
         let mut streams = JoinSet::new();
@@ -832,8 +830,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_chunked_reassembles_http_body() {
-        let raw = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked(raw).unwrap(), b"hello world");
+    fn upstream_normalizes_headers_and_preserves_base_path() {
+        let req = Request::post("https://example.org/a%2Fb?q=2")
+            .header("content-length", "3")
+            .header("connection", "x-private")
+            .header("x-private", "a")
+            .header("hysteria-auth", "secret")
+            .body(())
+            .unwrap();
+        let base = "https://localhost:8000/root/?v=1".parse().unwrap();
+        let out = upstream_request(&req, &base, true, Bytes::from_static(b"abc")).unwrap();
+        assert_eq!(out.uri(), "/root/a%2Fb?v=1&q=2");
+        assert_eq!(out.headers()["host"], "localhost:8000");
+        for key in ["content-length", "x-private", "hysteria-auth"] {
+            assert!(!out.headers().contains_key(key));
+        }
     }
 }

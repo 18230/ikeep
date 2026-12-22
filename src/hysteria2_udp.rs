@@ -8,7 +8,16 @@ use crate::{
 };
 use bytes::{Buf, Bytes};
 use quinn::Connection;
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
@@ -55,7 +64,7 @@ fn parse(mut data: Bytes) -> io::Result<Fragment> {
     let seq = data.get_u16();
     let part = data.get_u8();
     let count = data.get_u8();
-    if count == 0 || usize::from(count) > MAX_FRAGMENTS || count > 1 && part >= count {
+    if count == 0 || usize::from(count) > MAX_FRAGMENTS || part >= count {
         return Err(bad("bad Hysteria fragment index"));
     }
     let n = int_from(&mut data)?;
@@ -78,35 +87,55 @@ struct Pending {
     bytes: usize,
     count: usize,
     expiry: Instant,
+    budget: OwnedSemaphorePermit,
 }
 type Fragments = HashMap<(u32, u16), Pending>;
 struct Datagram {
     target: Target,
     data: Bytes,
+    _budget: OwnedSemaphorePermit,
 }
 fn reassemble(pending: &mut Fragments, packet: Fragment) -> Option<Datagram> {
     let target = authority(std::str::from_utf8(&packet.destination).ok()?).ok()?;
+    if packet.payload.len() > MAX_DATAGRAM {
+        return None;
+    }
+    let reserve = |n| {
+        crate::tuning::reserve(n).or_else(|| {
+            inc(&HY.capacity);
+            None
+        })
+    };
     if packet.count == 1 {
-        return (packet.payload.len() <= MAX_DATAGRAM).then_some(Datagram {
+        return Some(Datagram {
+            _budget: reserve(packet.payload.len() + packet.destination.len() + 9)?,
             target,
             data: packet.payload,
         });
     }
     let key = (packet.id, packet.seq);
+    let now = Instant::now();
+    if pending.get(&key).is_some_and(|p| p.expiry <= now) {
+        pending.remove(&key);
+    }
     if pending.len() >= MAX_PENDING && !pending.contains_key(&key) {
         return None;
     }
-    let fresh = || Pending {
-        destination: packet.destination.clone(),
-        parts: vec![None; usize::from(packet.count)],
-        bytes: 0,
-        count: 0,
-        expiry: Instant::now() + FRAGMENT_TTL,
+    let p = match pending.entry(key) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let count = usize::from(packet.count);
+            let budget = reserve(count * std::mem::size_of::<Option<Bytes>>())?;
+            e.insert(Pending {
+                budget,
+                destination: packet.destination.clone(),
+                parts: vec![None; count],
+                bytes: 0,
+                count: 0,
+                expiry: now + FRAGMENT_TTL,
+            })
+        }
     };
-    let p = pending.entry(key).or_insert_with(fresh);
-    if p.expiry <= Instant::now() {
-        *p = fresh();
-    }
     if p.destination != packet.destination || p.parts.len() != usize::from(packet.count) {
         pending.remove(&key);
         return None;
@@ -120,12 +149,20 @@ fn reassemble(pending: &mut Fragments, packet: Fragment) -> Option<Datagram> {
         pending.remove(&key);
         return None;
     }
+    let Some(credit) = reserve(packet.payload.len() + packet.destination.len() + 9) else {
+        pending.remove(&key);
+        return None;
+    };
+    p.budget.merge(credit);
     p.count += 1;
     *place = Some(packet.payload);
     if p.count != p.parts.len() {
         return None;
     }
     let p = pending.remove(&key)?;
+    // Both the fragments and the contiguous datagram exist while joining.
+    // Only the latter remains charged until delivery or queue cancellation.
+    let budget = reserve(p.bytes + packet.destination.len())?;
     let mut body = Vec::with_capacity(p.bytes);
     for part in p.parts.into_iter().flatten() {
         body.extend_from_slice(&part);
@@ -133,6 +170,7 @@ fn reassemble(pending: &mut Fragments, packet: Fragment) -> Option<Datagram> {
     Some(Datagram {
         target,
         data: Bytes::from(body),
+        _budget: budget,
     })
 }
 fn emit(
@@ -163,9 +201,10 @@ fn emit(
     for part in 0..count {
         head[6] = part as u8;
         head[7] = count as u8;
-        let mut wire = head.clone();
         let from = part * maximum;
         let to = (from + maximum).min(payload.len());
+        let mut wire = Vec::with_capacity(head.len() + to - from);
+        wire.extend_from_slice(&head);
         wire.extend_from_slice(&payload[from..to]);
         if diagnostic() {
             trace(format_args!(
@@ -180,7 +219,37 @@ fn emit(
 struct Session {
     ending: crate::endings::UdpSession,
     input: mpsc::Sender<Datagram>,
-    last: Instant,
+    activity: Arc<Activity>,
+    abort: tokio::task::AbortHandle,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+// Both directions refresh the idle deadline without a timer task per session.
+struct Activity {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+impl Activity {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+    fn touch(&self) {
+        self.last_ms
+            .fetch_max(self.start.elapsed().as_millis() as u64, Relaxed);
+    }
+    fn idle(&self, timeout: Duration) -> bool {
+        self.start
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.last_ms.load(Relaxed)))
+            >= timeout
+    }
 }
 struct Environment {
     account: crate::users::Account,
@@ -195,6 +264,7 @@ async fn actor(
     id: u32,
     mut queue: mpsc::Receiver<Datagram>,
     env: Arc<Environment>,
+    activity: Arc<Activity>,
     _permit: OwnedSemaphorePermit,
 ) -> io::Result<()> {
     let _sess_guard = crate::stats::CounterGuard::enter(&crate::stats::TABLE_UDP_SESSIONS);
@@ -228,7 +298,11 @@ async fn actor(
             }
             got=crate::tuning::wait_and_recv_udp(&egress, |data, source| {
                 let source = canonical(source);
-                if data.len() <= MAX_DATAGRAM && peers.get(&source).is_some_and(|e| *e > Instant::now()) {
+                let Some(expiry)=peers.get_mut(&source) else {return;};
+                let now=Instant::now();
+                if data.len() <= MAX_DATAGRAM && *expiry > now {
+                    *expiry=now+env.idle;
+                    activity.touch();
                     env.account.download(data.len());
                     if let Err(e) = emit(&env.conn, id, seq, source, data) {
                         inc(&HY.send);
@@ -250,8 +324,8 @@ pub async fn run(
     slots: Arc<Semaphore>,
     account: crate::users::Account,
     tag: String,
+    idle: Duration,
 ) -> io::Result<()> {
-    let idle = Duration::from_secs(conf.idle_timeout_seconds);
     let env = Arc::new(Environment {
         account,
         conn,
@@ -278,21 +352,26 @@ pub async fn run(
                     if sessions.len()>=MAX_SESSIONS {inc(&HY.capacity);continue;}
                     let Ok(permit)=slots.clone().try_acquire_owned() else{inc(&HY.capacity);continue;};
                     let (input,queue)=mpsc::channel(UDP_SESSION_QUEUE);
-                    workers.spawn(actor(id,queue,env.clone(),permit));
-                    sessions.insert(id,Session{ending:crate::endings::UdpSession::new(&HY.udp_session),input,last:Instant::now()});
+                    let activity=Arc::new(Activity::new());
+                    let abort=workers.spawn(actor(id,queue,env.clone(),activity.clone(),permit));
+                    sessions.insert(id,Session{ending:crate::endings::UdpSession::new(&HY.udp_session),input,activity,abort});
                 }
                 if let Some(s)=sessions.get_mut(&id){
-                    if HY.enqueue(&s.input,p){s.last=Instant::now();}
+                    if HY.enqueue(&s.input,p){s.activity.touch();}
                 }
             }
             _=tick.tick()=>{
-                sessions.retain(|_,s|s.ending.retain(s.last.elapsed()>=idle,s.input.is_closed()));
+                sessions.retain(|_,s|s.ending.retain(s.activity.idle(idle),s.input.is_closed()));
                 if sessions.is_empty() && sessions.capacity() > 64 {
                     sessions.shrink_to_fit();
                 }
                 fragments.retain(|_,p|p.expiry>Instant::now());
             }
-            done=workers.join_next(), if !workers.is_empty()=>{if !matches!(done,Some(Ok(Ok(())))){inc(&HY.errors);}}
+            done=workers.join_next(), if !workers.is_empty()=>match done {
+                Some(Ok(Ok(())))=>(),
+                Some(Err(e)) if e.is_cancelled()=>(),
+                _=>inc(&HY.errors),
+            }
         }
     }
 }
@@ -318,7 +397,28 @@ mod tests {
         }
     }
     #[test]
+    fn largest_udp_packet_and_one_over() {
+        let _guard = crate::tuning::TEST_MEM_LOCK.blocking_lock();
+        let mut pending = Fragments::default();
+        for size in [MAX_DATAGRAM, MAX_DATAGRAM + 1] {
+            let mut first = fragment(0, 2, b"");
+            first.payload = Bytes::from(vec![42; size - 1]);
+            assert!(reassemble(&mut pending, first).is_none());
+            let packet = reassemble(&mut pending, fragment(1, 2, b"x"));
+            assert!(pending.is_empty());
+            if size == MAX_DATAGRAM {
+                let packet = packet.unwrap();
+                assert_eq!(packet.data.len(), size);
+                assert_eq!(packet.data[size - 1], b'x');
+                assert!(packet._budget.num_permits() >= size);
+            } else {
+                assert!(packet.is_none());
+            }
+        }
+    }
+    #[test]
     fn reorders_and_deduplicates() {
+        let _guard = crate::tuning::TEST_MEM_LOCK.blocking_lock();
         let mut pending = Fragments::default();
         assert!(reassemble(&mut pending, fragment(1, 2, b"world")).is_none());
         assert!(reassemble(&mut pending, fragment(1, 2, b"world")).is_none());

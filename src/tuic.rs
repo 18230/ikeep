@@ -92,8 +92,11 @@ impl Server {
         let mut quic = ServerConfig::with_crypto(Arc::new(crypto));
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(
-            quinn::IdleTimeout::try_from(Duration::from_secs(idle_seconds.max(2)))
-                .map_err(net_error)?,
+            quinn::IdleTimeout::try_from(Duration::from_secs(
+                conf.quic_idle_timeout_seconds
+                    .unwrap_or(idle_seconds.max(2)),
+            ))
+            .map_err(net_error)?,
         ));
         conf.congestion_control.unwrap_or_default().configure(
             &mut transport,

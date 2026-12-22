@@ -69,6 +69,10 @@ impl Account {
         }
         true
     }
+    pub(crate) fn reject(&self) -> io::Error {
+        self.counters.rejected.fetch_add(1, Relaxed);
+        io::ErrorKind::PermissionDenied.into()
+    }
     pub fn enter(&self) -> io::Result<Lease> {
         let c = &self.counters;
         if !self.enabled
@@ -77,8 +81,7 @@ impl Account {
                 .try_update(Relaxed, Relaxed, |n| (n < self.max).then_some(n + 1))
                 .is_err()
         {
-            c.rejected.fetch_add(1, Relaxed);
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(self.reject());
         }
         c.total.fetch_add(1, Relaxed);
         crate::runtime::release_pre_auth();
@@ -174,6 +177,7 @@ impl AsyncWrite for Meter {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct User {
+    pub flow: Option<crate::reality::Flow>,
     pub name: String,
     enabled: Option<bool>,
     max_connections: Option<u64>,
@@ -359,6 +363,7 @@ impl Builder<'_> {
         identity: impl Fn(&K) -> &[u8],
     ) -> io::Result<List<K>> {
         let legacy = [User {
+            flow: None,
             name: label,
             enabled: None,
             max_connections: None,

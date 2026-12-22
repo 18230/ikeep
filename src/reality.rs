@@ -125,7 +125,7 @@ pub struct Server {
     associations: crate::xudp::Associations,
     tag: String,
     names: Vec<String>,
-    uid: crate::users::List<Zeroizing<[u8; 16]>>,
+    uid: crate::users::List<Credential>,
     x25519: StaticSecret,
     shorts: Vec<[u8; 8]>,
     max_lag: u64,
@@ -210,8 +210,17 @@ impl Server {
                 ("", None),
             ],
             [false, true, false],
-            |user| user.uuid(),
-            |v| &v[..],
+            |user| {
+                let flow = user.flow.or(conf.flow);
+                if flow == Some(Flow::Vision) && conf.transport.is_some() {
+                    return Err(bad("xtls-rprx-vision requires direct TCP transport"));
+                }
+                Ok(Credential {
+                    uuid: user.uuid()?,
+                    flow,
+                })
+            },
+            |v| &v.uuid[..],
         )?;
         let secret = match (
             !conf.private_key_env.is_empty(),
@@ -1416,9 +1425,16 @@ pub(crate) fn parse_hello(raw: &[u8]) -> io::Result<Hello> {
         alpn,
     })
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Flow {
+// Flow belongs to a listener credential, not the shared account counters.
+struct Credential {
+    uuid: Zeroizing<[u8; 16]>,
+    flow: Option<Flow>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum Flow {
+    #[serde(rename = "none", alias = "")]
     None,
+    #[serde(rename = "xtls-rprx-vision")]
     Vision,
 }
 enum Destination {
@@ -1473,11 +1489,14 @@ fn parse_flow_addons(mut addons: &[u8]) -> io::Result<Flow> {
 }
 async fn vless_request<R: AsyncRead + Unpin>(
     r: &mut R,
-    uid: &crate::users::List<Zeroizing<[u8; 16]>>,
+    uid: &crate::users::List<Credential>,
 ) -> io::Result<VlessRequest> {
     let mut auth = Zeroizing::new([0; 17]);
     r.read_exact(&mut auth[..]).await?;
-    let lease = crate::users::authenticate(uid, &auth[1..])?;
+    let (credential, account) = uid
+        .iter()
+        .find(|(key, _)| bool::from(key.uuid[..].ct_eq(&auth[1..])))
+        .ok_or_else(auth_error)?;
     if auth[0] != 0 {
         return Err(auth_error());
     }
@@ -1490,6 +1509,10 @@ async fn vless_request<R: AsyncRead + Unpin>(
         r.read_exact(&mut addons).await?;
         parse_flow_addons(&addons)?
     };
+    if credential.flow.is_some_and(|required| required != flow) {
+        return Err(account.reject());
+    }
+    let lease = account.enter()?;
     let udp = match r.read_u8().await? {
         1 => false,
         2 => true,
@@ -1919,13 +1942,25 @@ mod tests {
         h.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
         assert!(vless_request(
             &mut h.as_slice(),
-            &vec![(Zeroizing::new([6; 16]), crate::users::Account::test())]
+            &vec![(
+                Credential {
+                    uuid: Zeroizing::new([6; 16]),
+                    flow: None
+                },
+                crate::users::Account::test()
+            )]
         )
         .await
         .is_err());
         let req = vless_request(
             &mut h.as_slice(),
-            &vec![(Zeroizing::new([5; 16]), crate::users::Account::test())],
+            &vec![(
+                Credential {
+                    uuid: Zeroizing::new([5; 16]),
+                    flow: None,
+                },
+                crate::users::Account::test(),
+            )],
         )
         .await
         .unwrap();
@@ -1939,9 +1974,27 @@ mod tests {
         hv.extend_from_slice(&[0x0a, 0x10]);
         hv.extend_from_slice(b"xtls-rprx-vision");
         hv.extend_from_slice(&[1, 0, 80, 1, 127, 0, 0, 1]);
+        for (packet, required) in [(&h, Flow::Vision), (&hv, Flow::None)] {
+            let keys = vec![(
+                Credential {
+                    uuid: Zeroizing::new([5; 16]),
+                    flow: Some(required),
+                },
+                crate::users::Account::test(),
+            )];
+            assert!(vless_request(&mut packet.as_slice(), &keys).await.is_err());
+            let usage = keys[0].1.snapshot();
+            assert_eq!((usage.active, usage.total, usage.rejected), (0, 0, 1));
+        }
         let vreq = vless_request(
             &mut hv.as_slice(),
-            &vec![(Zeroizing::new([5; 16]), crate::users::Account::test())],
+            &vec![(
+                Credential {
+                    uuid: Zeroizing::new([5; 16]),
+                    flow: None,
+                },
+                crate::users::Account::test(),
+            )],
         )
         .await
         .unwrap();
@@ -2160,6 +2213,7 @@ mod tests {
         });
 
         let cfg = RealityConfig {
+            flow: None,
             tag: None,
             users: None,
             listen: "127.0.0.1:443".parse().unwrap(),

@@ -1248,6 +1248,7 @@ mod tests {
 
     #[tokio::test]
     async fn smux_concurrent_tcp_and_udp_roundtrip() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         let (tcp_addr, udp_addr) = spawn_echo_servers().await;
         let conf = Arc::new(Config::default());
         let rules = Arc::new(vec![Rule::parse("MATCH,DIRECT").unwrap()]);
@@ -1310,6 +1311,7 @@ mod tests {
 
     #[tokio::test]
     async fn yamux_concurrent_tcp_roundtrip() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         let (tcp_addr, _) = spawn_echo_servers().await;
         let conf = Arc::new(Config::default());
         let rules = Arc::new(vec![Rule::parse("MATCH,DIRECT").unwrap()]);
@@ -1370,6 +1372,7 @@ mod tests {
 
     #[tokio::test]
     async fn h2mux_concurrent_tcp_roundtrip() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         let (tcp_addr, _) = spawn_echo_servers().await;
         let conf = Arc::new(Config::default());
         let rules = Arc::new(vec![Rule::parse("MATCH,DIRECT").unwrap()]);
@@ -1478,6 +1481,7 @@ mod tests {
 
     #[tokio::test]
     async fn smux_and_yamux_large_response_after_client_half_close_fin() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         const RESP_LEN: usize = 256 * 1024;
         let expected: Vec<u8> = (0..RESP_LEN).map(|i| (i % 251) as u8).collect();
 
@@ -1581,6 +1585,7 @@ mod tests {
 
     #[tokio::test]
     async fn smux_and_yamux_reverse_half_close_large_upload() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         const UPLOAD_LEN: usize = 96 * 1024;
         let expected: Vec<u8> = (0..UPLOAD_LEN).map(|i| (i % 241) as u8).collect();
 

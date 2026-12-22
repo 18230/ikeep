@@ -1,4 +1,4 @@
-# ikeep 0.9.7
+# ikeep 0.9.8
 
 ikeep is a lightweight, high-performance proxy server written in Rust and Tokio. It is designed for production node deployments and supports clients compatible with **mihomo (Clash.Meta)**, **Xray-core**, **shadowsocks-rust**, **Hysteria2**, **AnyTLS**, and **TUIC**.
 
@@ -48,14 +48,24 @@ All settings are optional. Omitting a setting has the same effect as `auto`, whi
 | Setting | Default behavior | Explicit choices |
 |---|---|---|
 | Top-level `tcp-congestion-control` | Keep the kernel default | Linux only, `bbr`, `cubic`, `reno` |
-| Hysteria2 listener `congestion-control` | Brutal with positive `down-mbps`, otherwise BBR | `cubic`, `bbr`, `new-reno`, `brutal` |
+| Hysteria2 listener `congestion-control` | BBR until authentication, then Brutal for a positive client receive rate, otherwise BBR | `cubic`, `bbr`, `new-reno`, `brutal` |
 | TUIC listener `congestion-control` | CUBIC | `cubic`, `bbr`, `new-reno`, `brutal` |
 
-An explicit QUIC algorithm takes precedence over bandwidth-based selection. Both protocols also accept `new_reno`. Brutal requires positive `down-mbps`. With a different algorithm this value still informs QUIC window sizing.
+An explicit QUIC algorithm takes precedence over bandwidth-based selection. Both protocols also accept `new_reno`. Explicit Brutal requires positive `down-mbps`. With a different algorithm this value still informs QUIC window sizing.
+
+Hysteria2 rates use the client perspective. `up-mbps` advertises server receive capacity (0 means unlimited). In auto mode, `down-mbps` caps the requested send rate for each connection. An absent or zero client rate selects BBR. With `ignore-client-bandwidth: true`, auto mode keeps BBR and advertises `auto`. Explicit congestion controllers retain their configured behavior. The congestion target is not a hard traffic quota.
 
 TCP selection applies to new accepted proxy sockets and TCP dials, including the outbound TCP leg of a QUIC stream. It leaves host settings and other programs unchanged. Check explicit TCP modes on the destination host under the service account with `ikeep --check config.yaml`. Unavailable algorithms cause configuration validation to fail. If a later socket cannot apply the setting, iKeep retains the kernel setting and logs a warning once per configuration.
 
 After a successful SIGHUP reload, new TCP sockets and new QUIC connections use the new settings. Existing QUIC connections keep their controller, including for new streams. Reconnect the client to test a change immediately.
+
+## QUIC and UDP idle timeouts
+
+Each Hysteria2 or TUIC listener can set `quic-idle-timeout-seconds` (2–86400) and `udp-idle-timeout-seconds` (1–86400) independently. Omitted values inherit the global `idle-timeout-seconds`, with a minimum of two seconds for QUIC. QUIC peers can negotiate a shorter timeout. Expiring a UDP session leaves its parent connection open. Closing the connection releases all its sessions.
+
+## REALITY flow policy
+
+Set `flow: xtls-rprx-vision` on a direct TCP REALITY listener to require Vision, or `flow: none` (also `flow: ""`) to require plain VLESS. A `users` entry can override the listener's setting. If both omit the field, either mode is accepted where the transport supports it. A mismatched flow is rejected before opening the destination.
 
 ## REALITY UDP compatibility
 

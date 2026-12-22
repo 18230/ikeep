@@ -707,6 +707,7 @@ mod tests {
     use std::time::Duration;
     #[tokio::test]
     async fn h2_grpc_multiplexed_stream_roundtrip() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         let (mut client, server) = tokio::io::duplex(65536);
         let srv_task = tokio::spawn(async move {
             serve_transport(
@@ -767,6 +768,7 @@ mod tests {
 
     #[tokio::test]
     async fn h2_fragmented_frames_survive_stream_completion() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         for cut in 0..=9 {
             let (mut client, server) = tokio::io::duplex(65536);
             let srv = tokio::spawn(serve_transport(
@@ -820,6 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn h2_shutdown_waits_for_window_sends_end_stream_once_and_errors_on_reset() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         for use_grpc in [true, false] {
             let (client_io, server_io) = tokio::io::duplex(65536);
             let mode = if use_grpc {

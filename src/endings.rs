@@ -1,4 +1,5 @@
 //! Fixed-cardinality termination counters. No addresses, user IDs or error strings.
+use futures_util::FutureExt;
 use std::{
     io,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -276,44 +277,45 @@ pub(crate) fn quic_session(result: io::Result<()>, conn: &quinn::Connection) -> 
 }
 
 impl Endings {
-    pub(crate) async fn observe(
+    // Return the task-local scope directly. Nested async wrappers would store
+    // another copy of the whole protocol future at each layer in debug builds.
+    pub(crate) fn observe(
         &'static self,
         stage: Stage,
         work: impl std::future::Future<Output = io::Result<()>>,
-    ) -> io::Result<()> {
-        self.observe_with(stage, work, reason).await
+    ) -> impl std::future::Future<Output = io::Result<()>> {
+        self.observe_with(stage, work, reason)
     }
 
-    pub(crate) async fn observe_quic_stream(
+    pub(crate) fn observe_quic_stream(
         &'static self,
         work: impl std::future::Future<Output = io::Result<()>>,
-    ) -> io::Result<()> {
+    ) -> impl std::future::Future<Output = io::Result<()>> {
         self.observe_with(Stage::Command, work, quic_stream_reason)
-            .await
     }
 
-    async fn observe_with(
+    fn observe_with(
         &'static self,
         stage: Stage,
         work: impl std::future::Future<Output = io::Result<()>>,
         classify: impl FnOnce(Stage, &io::Result<()>) -> Reason,
-    ) -> io::Result<()> {
+    ) -> impl std::future::Future<Output = io::Result<()>> {
         let active = Active {
             counts: self,
             stage: stage.into(),
             done: false.into(),
         };
-        CURRENT
-            .scope(active, async move {
-                let result = work.await;
+        CURRENT.scope(
+            active,
+            work.map(move |result| {
                 CURRENT.with(|a| {
                     let stage = a.stage.get();
                     self.add(stage, classify(stage, &result));
                     a.done.set(true);
                 });
                 result
-            })
-            .await
+            }),
+        )
     }
     pub(crate) const fn new() -> Self {
         Self([const { AtomicU64::new(0) }; Stage::VALUES.len() * N])
@@ -404,6 +406,20 @@ pub(crate) fn prometheus(out: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn observation_does_not_multiply_future_size() {
+        static COUNTS: super::Endings = super::Endings::new();
+        let data = [0u8; 8192];
+        let work = async move {
+            std::future::pending::<()>().await;
+            std::hint::black_box(&data);
+            Ok(())
+        };
+        let size = std::mem::size_of_val(&work);
+        let observed = COUNTS.observe(super::Stage::Setup, work);
+        assert!(std::mem::size_of_val(&observed) < size + 512);
+    }
+
     use super::*;
     #[tokio::test]
     async fn fallback_tcp_reset_counts_the_failing_endpoint_once() {

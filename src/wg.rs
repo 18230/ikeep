@@ -1470,6 +1470,7 @@ mod tests {
 
     #[tokio::test]
     async fn wireguard_end_to_end_noise_ikpsk2_udp_loopback() {
+        let _memory = crate::tuning::TEST_MEM_LOCK.lock().await;
         let priv_a = [0x11u8; 32];
         let pub_a = PublicKey::from(&StaticSecret::from(priv_a)).to_bytes();
         let priv_b = [0x22u8; 32];

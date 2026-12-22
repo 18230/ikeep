@@ -49,7 +49,7 @@ class Echo:
                 if self.decoy:
                     self.decoy.sendto(b"unexpected source must not reach client", peer)
                 self.sock.sendto(data, peer)
-            except TimeoutError:
+            except (socket.timeout, TimeoutError):
                 pass
             except OSError:
                 if self.alive:

@@ -608,6 +608,8 @@ fn default_masq_status() -> u16 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Hysteria2Config {
+    pub quic_idle_timeout_seconds: Option<u64>,
+    pub udp_idle_timeout_seconds: Option<u64>,
     pub tag: Option<String>,
     pub users: Option<Vec<crate::users::User>>,
     pub listen: SocketAddr,
@@ -672,6 +674,7 @@ pub struct VmessConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct TuicConfig {
+    pub quic_idle_timeout_seconds: Option<u64>,
     pub tag: Option<String>,
     pub udp_idle_timeout_seconds: Option<u64>,
     pub users: Option<Vec<crate::users::User>>,
@@ -700,6 +703,7 @@ pub struct TuicConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RealityConfig {
+    pub flow: Option<crate::reality::Flow>,
     pub tag: Option<String>,
     pub users: Option<Vec<crate::users::User>>,
     pub listen: SocketAddr,
@@ -789,12 +793,36 @@ impl Config {
             conf.tuning_overrides =
                 serde_yaml_ng::from_slice(&input).map_err(|e| bad(e.to_string()))?;
         }
-        if conf
-            .tuic
+        for (quic, udp) in conf
+            .hysteria2
             .iter()
-            .filter_map(|t| t.udp_idle_timeout_seconds)
-            .any(|n| !(1..=86400).contains(&n))
-            || !(1..=65536).contains(&conf.max_connections)
+            .map(|x| (x.quic_idle_timeout_seconds, x.udp_idle_timeout_seconds))
+            .chain(
+                conf.tuic
+                    .iter()
+                    .map(|x| (x.quic_idle_timeout_seconds, x.udp_idle_timeout_seconds)),
+            )
+        {
+            if quic.is_some_and(|n| !(2..=86400).contains(&n)) {
+                return Err(bad("quic-idle-timeout-seconds must be 2..=86400"));
+            }
+            if udp.is_some_and(|n| !(1..=86400).contains(&n)) {
+                return Err(bad("udp-idle-timeout-seconds must be 1..=86400"));
+            }
+        }
+        let has_flow = |users: &Option<Vec<crate::users::User>>| {
+            users.iter().flatten().any(|u| u.flow.is_some())
+        };
+        if conf.trojan.iter().any(|x| has_flow(&x.users))
+            || conf.anytls.iter().any(|x| has_flow(&x.users))
+            || conf.hysteria2.iter().any(|x| has_flow(&x.users))
+            || conf.tuic.iter().any(|x| has_flow(&x.users))
+            || conf.vmess.iter().any(|x| has_flow(&x.users))
+            || conf.ss2022.iter().any(|x| has_flow(&x.users))
+        {
+            return Err(bad("user flow is only supported by REALITY"));
+        }
+        if !(1..=65536).contains(&conf.max_connections)
             || !(1..=65536).contains(&conf.max_connections_per_ip)
             || !(1..=65536).contains(&conf.max_pre_auth_connections)
             || (conf.relay_buffer_bytes != 0 && !(4096..=65536).contains(&conf.relay_buffer_bytes))
@@ -1665,6 +1693,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn listener_timeout_bounds() {
+        let path = std::env::temp_dir().join(format!("ikeep-idle-{}.yaml", std::process::id()));
+        for kind in ["hysteria2", "tuic"] {
+            for (quic, udp, valid) in [
+                (2, 1, true),
+                (86400, 86400, true),
+                (1, 2, false),
+                (2, 0, false),
+                (86401, 1, false),
+                (2, 86401, false),
+            ] {
+                let input=format!("mixed-port: 8888\n{kind}:\n  listen: '127.0.0.1:8443'\n  certificate: cert.pem\n  private-key: key.pem\n  quic-idle-timeout-seconds: {quic}\n  udp-idle-timeout-seconds: {udp}\n");
+                std::fs::write(&path, input).unwrap();
+                let result = Config::load(path.to_str().unwrap());
+                assert_eq!(
+                    result.is_ok(),
+                    valid,
+                    "{kind} {quic} {udp}: {:?}",
+                    result.err()
+                );
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn mixed_port_zero_and_inline_credentials_validate() {
         let path = std::env::temp_dir().join(format!("ikeep-cfg-test-{}.yaml", std::process::id()));
